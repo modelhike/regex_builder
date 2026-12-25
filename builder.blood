@@ -1,0 +1,883 @@
+namespace regex_builder
+
+/// Mutable state for the scoped trailing-closure builder style.
+pub struct Builder {
+    priv out: std.bytes.Bytes,
+    priv count: u64,
+    priv last_prec: Prec,
+    priv needs_pcre: bool,
+    priv has_class_set_ops: bool,
+    priv err: Option<BuildError>,
+}
+
+/// Mutable state for collecting alternation branches.
+pub struct ChoiceBuilder {
+    priv alts: Vec<Pat>,
+    priv needs_pcre: bool,
+    priv has_class_set_ops: bool,
+    priv err: Option<BuildError>,
+}
+
+/// Mutable state for collecting character-class members.
+pub struct ClassBuilder {
+    priv out: std.bytes.Bytes,
+    priv count: u64,
+    priv has_class_set_ops: bool,
+    priv err: Option<BuildError>,
+}
+
+/// Creates an empty sequence builder.
+priv fn new_builder() -> Builder {
+    Builder {
+        out: std.bytes.Bytes.new(),
+        count: 0,
+        last_prec: .Seq,
+        needs_pcre: false,
+        has_class_set_ops: false,
+        err: .None,
+    }
+}
+
+/// Records the first construction error in a slot.
+priv fn record_error(mut slot: Option<BuildError>, move err: BuildError) {
+    if slot.is_none() {
+        slot = .Some(err)
+    }
+}
+
+/// Merges the first error of `err` into `slot`.
+priv fn merge_error(mut slot: Option<BuildError>, err: Option<BuildError>) {
+    if err is .Some(e) {
+        record_error(mut slot, e.clone())
+    }
+}
+
+/// Finishes a sequence builder as an immutable pattern fragment.
+priv fn finish_builder(move b: Builder) -> Pat {
+    let src = b.out.to_str() ?? ""
+    Pat {
+        src,
+        prec: b.last_prec,
+        needs_pcre: b.needs_pcre,
+        has_class_set_ops: b.has_class_set_ops,
+        err: b.err,
+    }
+}
+
+/// Appends one already-rendered fragment to a sequence.
+priv fn push_piece(mut b: Builder, src: str, prec: Prec, needs_pcre: bool, err: Option<BuildError>) {
+    push_piece_meta(mut b, src, prec, needs_pcre, false, err)
+}
+
+/// Appends one already-rendered fragment plus class-set metadata to a sequence.
+priv fn push_piece_meta(mut b: Builder, src: str, prec: Prec, needs_pcre: bool, class_set_ops: bool, err: Option<BuildError>) {
+    merge_error(mut b.err, err)
+    if src.is_empty() { return }
+    if prec is .Alt {
+        b.out.push_str("(?:")
+        b.out.push_str(src)
+        b.out.push_byte(')')
+    } else {
+        b.out.push_str(src)
+    }
+    if needs_pcre { b.needs_pcre = true }
+    if class_set_ops { b.has_class_set_ops = true }
+    if b.count == 0 {
+        b.last_prec = prec
+    } else {
+        b.last_prec = .Seq
+    }
+    b.count += 1
+}
+
+/// Appends one literal fragment without additional sequence wrapping.
+priv fn push_exact(mut b: Builder, src: str, prec: Prec, needs_pcre: bool) {
+    push_exact_meta(mut b, src, prec, needs_pcre, false)
+}
+
+/// Appends one literal fragment plus class-set metadata without additional sequence wrapping.
+priv fn push_exact_meta(mut b: Builder, src: str, prec: Prec, needs_pcre: bool, class_set_ops: bool) {
+    if src.is_empty() { return }
+    b.out.push_str(src)
+    if needs_pcre { b.needs_pcre = true }
+    if class_set_ops { b.has_class_set_ops = true }
+    if b.count == 0 {
+        b.last_prec = prec
+    } else {
+        b.last_prec = .Seq
+    }
+    b.count += 1
+}
+
+/// Applies `op` and `mode` to an immutable sub-pattern.
+priv fn quantified_pat(mut p: Builder, pat: Pat, op: str, mode: QuantMode) {
+    merge_error(mut p.err, pat.err)
+    if pat.src.is_empty() || !(pat.prec is .Atom) {
+        p.out.push_str("(?:")
+        p.out.push_str(pat.src)
+        p.out.push_byte(')')
+    } else {
+        p.out.push_str(pat.src)
+    }
+    p.out.push_str(op)
+    if mode is .Reluctant {
+        p.out.push_byte('?')
+    } else if mode is .Possessive {
+        p.out.push_byte('+')
+        p.needs_pcre = true
+    }
+    if pat.needs_pcre { p.needs_pcre = true }
+    if pat.has_class_set_ops { p.has_class_set_ops = true }
+    if p.count == 0 {
+        p.last_prec = .Quantified
+    } else {
+        p.last_prec = .Seq
+    }
+    p.count += 1
+}
+
+/// Builds `body`, then applies `op` and `mode` to it.
+priv fn quantified_body(mut p: Builder, op: str, mode: QuantMode, body: (mut Builder) -> ()) {
+    let sub = build(body)
+    quantified_pat(mut p, sub, op, mode)
+}
+
+/// Appends a sub-builder wrapped in `open` and `close` as one atom.
+priv fn wrapped_body(mut p: Builder, open: str, close: str, needs_pcre: bool, body: (mut Builder) -> ()) {
+    let sub = build(body)
+    merge_error(mut p.err, sub.err)
+    p.out.push_str(open)
+    p.out.push_str(sub.src)
+    p.out.push_str(close)
+    if needs_pcre || sub.needs_pcre { p.needs_pcre = true }
+    if sub.has_class_set_ops { p.has_class_set_ops = true }
+    if p.count == 0 {
+        p.last_prec = .Atom
+    } else {
+        p.last_prec = .Seq
+    }
+    p.count += 1
+}
+
+/// Renders a character-class range body (`lo-hi`) and validates both endpoints.
+priv fn class_range_body(lo: u32, hi: u32) -> str fails { BuildError } {
+    if lo > hi {
+        fail .InvalidRange { lo, hi }
+    }
+    let out = std.bytes.Bytes.new()
+    escape_class_char(mut out, lo)?
+    out.push_byte('-')
+    escape_class_char(mut out, hi)?
+    out.to_str() ?? ""
+}
+
+/// Finishes a character-class builder, optionally negated.
+priv fn finish_class(move cc: ClassBuilder, negated: bool) -> Pat {
+    if cc.count == 0 {
+        record_error(mut cc.err, .EmptyClass)
+    }
+    let body = cc.out.to_str() ?? ""
+    let src = if negated { "[^$body]" } else { "[$body]" }
+    Pat { src, prec: .Atom, needs_pcre: false, has_class_set_ops: cc.has_class_set_ops, err: cc.err }
+}
+
+/// Builds a pattern with the scoped trailing-closure builder style.
+pub fn build(body: (mut Builder) -> ()) -> Pat {
+    let b = new_builder()
+    body(mut b)
+    finish_builder(move b)
+}
+
+/// Builds one alternation with the scoped trailing-closure builder style.
+pub fn choice(body: (mut ChoiceBuilder) -> ()) -> Pat {
+    let c = ChoiceBuilder { alts: Vec.new(), needs_pcre: false, has_class_set_ops: false, err: .None }
+    body(mut c)
+    finish_choice(move c)
+}
+
+/// Finishes collected alternation branches.
+priv fn finish_choice(move c: ChoiceBuilder) -> Pat {
+    if c.alts.len() == 0 {
+        record_error(mut c.err, .EmptyChoice)
+        return Pat { src: "", prec: .Seq, needs_pcre: c.needs_pcre, has_class_set_ops: c.has_class_set_ops, err: c.err }
+    }
+    if c.alts.len() == 1 {
+        return c.alts[0].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let needs_pcre = c.needs_pcre
+    let has_class_set_ops = c.has_class_set_ops
+    let err = c.err
+    for i in 0..c.alts.len() {
+        if i > 0 { out.push_byte('|') }
+        out.push_str(c.alts[i].src)
+        if c.alts[i].needs_pcre { needs_pcre = true }
+        if c.alts[i].has_class_set_ops { has_class_set_ops = true }
+        merge_error(mut err, c.alts[i].err)
+    }
+    Pat {
+        src: out.to_str() ?? "",
+        prec: .Alt,
+        needs_pcre,
+        has_class_set_ops,
+        err,
+    }
+}
+
+/// Builds an alternation from existing pattern fragments.
+pub fn choice_of(pats: [Pat]) -> Pat {
+    let c = ChoiceBuilder { alts: Vec.new(), needs_pcre: false, has_class_set_ops: false, err: .None }
+    for pat in pats {
+        c.alts.push(pat.clone())
+    }
+    finish_choice(move c)
+}
+
+/// Builds an alternation whose branches are escaped literals.
+pub fn choice_of_literals(lits: [str]) -> Pat {
+    if lits.len() == 0 {
+        return Pat { src: "", prec: .Seq, needs_pcre: false, err: .Some(.EmptyChoice) }
+    }
+    if lits.len() == 1 { return lit(lits[0]) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lits.len() {
+        if i > 0 { out.push_byte('|') }
+        push_escaped_literal(mut out, lits[i])
+    }
+    Pat { src: out.to_str() ?? "", prec: .Alt, needs_pcre: false, err: .None }
+}
+
+/// Builds a positive custom character class.
+pub fn char_class(body: (mut ClassBuilder) -> ()) -> Pat {
+    let cc = ClassBuilder { out: std.bytes.Bytes.new(), count: 0, has_class_set_ops: false, err: .None }
+    body(mut cc)
+    finish_class(move cc, false)
+}
+
+/// Builds a negated custom character class.
+pub fn negated_char_class(body: (mut ClassBuilder) -> ()) -> Pat {
+    let cc = ClassBuilder { out: std.bytes.Bytes.new(), count: 0, has_class_set_ops: false, err: .None }
+    body(mut cc)
+    finish_class(move cc, true)
+}
+
+/// Returns an escaped literal pattern fragment.
+pub fn lit(text: str) -> Pat {
+    let escaped = escape_literal(text)
+    let prec = if escaped.is_empty() {
+        Prec.Seq
+    } else if std.text.char_count(text) == 1 {
+        Prec.Atom
+    } else {
+        Prec.Seq
+    }
+    Pat { src: escaped, prec, needs_pcre: false, err: .None }
+}
+
+/// Returns a raw pattern fragment. Raw text is inserted verbatim; top-level alternations are
+/// wrapped when concatenated, and the fragment is treated as a sequence when quantified.
+pub fn raw(pattern: str) -> Pat {
+    let prec = if has_top_level_alt(pattern) { Prec.Alt } else { Prec.Seq }
+    Pat {
+        src: pattern.clone(),
+        prec,
+        needs_pcre: regex.needs_pcre(pattern),
+        has_class_set_ops: has_class_set_ops_pattern(pattern),
+        err: .None,
+    }
+}
+
+/// Appends escaped literal text. One-scalar literals remain atoms; longer literals are sequences.
+pub fn Builder.lit(mut p: Builder, text: str) {
+    if text.is_empty() { return }
+    let part = regex_builder.lit(text)
+    push_piece(mut p, part.src, part.prec, part.needs_pcre, part.err)
+}
+
+/// Appends an existing pattern fragment, wrapping alternations before concatenation.
+pub fn Builder.add(mut p: Builder, pat: Pat) {
+    push_piece_meta(mut p, pat.src, pat.prec, pat.needs_pcre, pat.has_class_set_ops, pat.err)
+}
+
+/// Appends raw regex syntax verbatim.
+pub fn Builder.raw(mut p: Builder, pattern: str) {
+    let part = regex_builder.raw(pattern)
+    push_piece_meta(mut p, part.src, part.prec, part.needs_pcre, part.has_class_set_ops, part.err)
+}
+
+/// Appends a non-capturing group built by `body`.
+pub fn Builder.group(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?:", ")", false, body)
+}
+
+/// Appends an atomic group; requires the PCRE engine.
+pub fn Builder.atomic(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?>", ")", true, body)
+}
+
+/// Appends a class matching any Unicode scalar, including newline.
+pub fn Builder.any(mut p: Builder) {
+    push_exact(mut p, "[\\s\\S]", .Atom, false)
+}
+
+/// Appends `.`, matching any scalar except newline under default flags.
+pub fn Builder.any_non_newline(mut p: Builder) {
+    push_exact(mut p, ".", .Atom, false)
+}
+
+/// Appends `\\s`.
+pub fn Builder.whitespace(mut p: Builder) {
+    push_exact(mut p, "\\s", .Atom, false)
+}
+
+/// Appends `\\S`.
+pub fn Builder.non_whitespace(mut p: Builder) {
+    push_exact(mut p, "\\S", .Atom, false)
+}
+
+/// Appends a horizontal-whitespace class.
+pub fn Builder.horizontal_whitespace(mut p: Builder) {
+    push_exact(mut p, "[ \\t]", .Atom, false)
+}
+
+/// Appends `\\s*`.
+pub fn Builder.whitespaces(mut p: Builder) {
+    push_exact(mut p, "\\s*", .Quantified, false)
+}
+
+/// Appends `\\s+`.
+pub fn Builder.whitespaces1(mut p: Builder) {
+    push_exact(mut p, "\\s+", .Quantified, false)
+}
+
+/// Appends `\\d`.
+pub fn Builder.digit(mut p: Builder) {
+    push_exact(mut p, "\\d", .Atom, false)
+}
+
+/// Appends `\\D`.
+pub fn Builder.non_digit(mut p: Builder) {
+    push_exact(mut p, "\\D", .Atom, false)
+}
+
+/// Appends `\\w`.
+pub fn Builder.word(mut p: Builder) {
+    push_exact(mut p, "\\w", .Atom, false)
+}
+
+/// Appends `\\W`.
+pub fn Builder.non_word(mut p: Builder) {
+    push_exact(mut p, "\\W", .Atom, false)
+}
+
+/// Appends an ASCII hexadecimal-digit class.
+pub fn Builder.hex_digit(mut p: Builder) {
+    push_exact(mut p, "[0-9A-Fa-f]", .Atom, false)
+}
+
+/// Appends a CRLF-aware newline atom.
+pub fn Builder.newline(mut p: Builder) {
+    push_exact(mut p, "(?:\\r\\n|[\\n\\r])", .Atom, false)
+}
+
+/// Appends a positive Unicode property escape.
+pub fn Builder.unicode_prop(mut p: Builder, prop: str) {
+    if prop.is_empty() {
+        record_error(mut p.err, .InvalidProperty { name: "" })
+        return
+    }
+    push_exact(mut p, "\\p{$prop}", .Atom, false)
+}
+
+/// Appends a negative Unicode property escape.
+pub fn Builder.not_unicode_prop(mut p: Builder, prop: str) {
+    if prop.is_empty() {
+        record_error(mut p.err, .InvalidProperty { name: "" })
+        return
+    }
+    push_exact(mut p, "\\P{$prop}", .Atom, false)
+}
+
+/// Appends a positive class containing every scalar in `chars`.
+pub fn Builder.any_of(mut p: Builder, chars: str) {
+    if chars.is_empty() {
+        record_error(mut p.err, .EmptyClass)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    escape_class_chars(mut out, chars)
+    let body = out.to_str() ?? ""
+    push_exact(mut p, "[$body]", .Atom, false)
+}
+
+/// Appends a negated class containing every scalar in `chars`.
+pub fn Builder.none_of(mut p: Builder, chars: str) {
+    if chars.is_empty() {
+        record_error(mut p.err, .EmptyClass)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    escape_class_chars(mut out, chars)
+    let body = out.to_str() ?? ""
+    push_exact(mut p, "[^$body]", .Atom, false)
+}
+
+/// Appends a one-range character class between two Unicode scalars.
+pub fn Builder.range(mut p: Builder, lo: u32, hi: u32) {
+    let body = try {
+        class_range_body(lo, hi)?
+    } catch {
+        e => {
+            record_error(mut p.err, e)
+            ""
+        },
+    }
+    if body.is_empty() { return }
+    push_exact(mut p, "[$body]", .Atom, false)
+}
+
+/// Appends a custom positive character class.
+pub fn Builder.char_class(mut p: Builder, body: (mut ClassBuilder) -> ()) {
+    let part = regex_builder.char_class(body)
+    push_piece_meta(mut p, part.src, part.prec, part.needs_pcre, part.has_class_set_ops, part.err)
+}
+
+/// Appends a custom negated character class.
+pub fn Builder.negated_char_class(mut p: Builder, body: (mut ClassBuilder) -> ()) {
+    let part = regex_builder.negated_char_class(body)
+    push_piece_meta(mut p, part.src, part.prec, part.needs_pcre, part.has_class_set_ops, part.err)
+}
+
+/// Makes `body` optional.
+pub fn Builder.optional(mut p: Builder, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "?", .Eager, body)
+}
+
+/// Makes `body` optional using `mode`.
+pub fn Builder.optional_mode(mut p: Builder, mode: QuantMode, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "?", mode, body)
+}
+
+/// Makes an escaped literal optional.
+pub fn Builder.optional_lit(mut p: Builder, text: str) {
+    quantified_pat(mut p, lit(text), "?", .Eager)
+}
+
+/// Makes an existing pattern optional.
+pub fn Builder.optional_pat(mut p: Builder, pat: Pat) {
+    quantified_pat(mut p, pat, "?", .Eager)
+}
+
+/// Repeats `body` zero or more times.
+pub fn Builder.zero_or_more(mut p: Builder, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "*", .Eager, body)
+}
+
+/// Repeats `body` zero or more times using `mode`.
+pub fn Builder.zero_or_more_mode(mut p: Builder, mode: QuantMode, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "*", mode, body)
+}
+
+/// Repeats `body` zero or more times reluctantly.
+pub fn Builder.zero_or_more_reluctant(mut p: Builder, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "*", .Reluctant, body)
+}
+
+/// Repeats an existing pattern zero or more times.
+pub fn Builder.zero_or_more_pat(mut p: Builder, pat: Pat) {
+    quantified_pat(mut p, pat, "*", .Eager)
+}
+
+/// Repeats `body` one or more times.
+pub fn Builder.one_or_more(mut p: Builder, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "+", .Eager, body)
+}
+
+/// Repeats `body` one or more times using `mode`.
+pub fn Builder.one_or_more_mode(mut p: Builder, mode: QuantMode, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "+", mode, body)
+}
+
+/// Repeats `body` one or more times reluctantly.
+pub fn Builder.one_or_more_reluctant(mut p: Builder, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "+", .Reluctant, body)
+}
+
+/// Repeats an existing pattern one or more times.
+pub fn Builder.one_or_more_pat(mut p: Builder, pat: Pat) {
+    quantified_pat(mut p, pat, "+", .Eager)
+}
+
+/// Repeats `body` exactly `count` times.
+pub fn Builder.repeat_exact(mut p: Builder, count: u64, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "{${count}}", .Eager, body)
+}
+
+/// Repeats `body` at least `min` times.
+pub fn Builder.repeat_at_least(mut p: Builder, min: u64, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "{${min},}", .Eager, body)
+}
+
+/// Repeats `body` at least `min` times using `mode`.
+pub fn Builder.repeat_at_least_mode(mut p: Builder, min: u64, mode: QuantMode, body: (mut Builder) -> ()) {
+    quantified_body(mut p, "{${min},}", mode, body)
+}
+
+/// Repeats `body` between `min` and `max` times, recording an error when the bounds are inverted.
+pub fn Builder.repeat_between(mut p: Builder, min: u64, max: u64, body: (mut Builder) -> ()) {
+    if min > max {
+        record_error(mut p.err, .InvalidRepeat { min, max })
+    }
+    quantified_body(mut p, "{${min},${max}}", .Eager, body)
+}
+
+/// Repeats `body` between `min` and `max` times using `mode`, recording inverted bounds.
+pub fn Builder.repeat_between_mode(mut p: Builder, min: u64, max: u64, mode: QuantMode, body: (mut Builder) -> ()) {
+    if min > max {
+        record_error(mut p.err, .InvalidRepeat { min, max })
+    }
+    quantified_body(mut p, "{${min},${max}}", mode, body)
+}
+
+/// Appends an alternation built by `body`.
+pub fn Builder.choice(mut p: Builder, body: (mut ChoiceBuilder) -> ()) {
+    let part = regex_builder.choice(body)
+    push_piece_meta(mut p, part.src, part.prec, part.needs_pcre, part.has_class_set_ops, part.err)
+}
+
+/// Appends an alternation of existing patterns.
+pub fn Builder.choice_of(mut p: Builder, pats: [Pat]) {
+    let part = regex_builder.choice_of(pats)
+    push_piece_meta(mut p, part.src, part.prec, part.needs_pcre, part.has_class_set_ops, part.err)
+}
+
+/// Appends an alternation of escaped literals.
+pub fn Builder.choice_of_literals(mut p: Builder, lits: [str]) {
+    let part = regex_builder.choice_of_literals(lits)
+    push_piece(mut p, part.src, part.prec, part.needs_pcre, part.err)
+}
+
+/// Appends a numbered capture group.
+pub fn Builder.capture(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(", ")", false, body)
+}
+
+/// Appends a named capture group after validating its name.
+pub fn Builder.capture_named(mut p: Builder, name: str, body: (mut Builder) -> ()) {
+    if !is_valid_group_name(name) {
+        record_error(mut p.err, .InvalidGroupName { name: name.clone() })
+    }
+    wrapped_body(mut p, "(?P<$name>", ")", false, body)
+}
+
+/// Captures an existing pattern in a numbered group.
+pub fn Builder.capture_pat(mut p: Builder, pat: Pat) {
+    merge_error(mut p.err, pat.err)
+    p.out.push_byte('(')
+    p.out.push_str(pat.src)
+    p.out.push_byte(')')
+    if pat.needs_pcre { p.needs_pcre = true }
+    if pat.has_class_set_ops { p.has_class_set_ops = true }
+    if p.count == 0 { p.last_prec = .Atom } else { p.last_prec = .Seq }
+    p.count += 1
+}
+
+/// Captures an existing pattern in a named group.
+pub fn Builder.capture_named_pat(mut p: Builder, name: str, pat: Pat) {
+    if !is_valid_group_name(name) {
+        record_error(mut p.err, .InvalidGroupName { name: name.clone() })
+    }
+    merge_error(mut p.err, pat.err)
+    p.out.push_str("(?P<$name>")
+    p.out.push_str(pat.src)
+    p.out.push_byte(')')
+    if pat.needs_pcre { p.needs_pcre = true }
+    if pat.has_class_set_ops { p.has_class_set_ops = true }
+    if p.count == 0 { p.last_prec = .Atom } else { p.last_prec = .Seq }
+    p.count += 1
+}
+
+/// Appends a positive lookahead; requires the PCRE engine.
+pub fn Builder.lookahead(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?=", ")", true, body)
+}
+
+/// Appends a negative lookahead; requires the PCRE engine.
+pub fn Builder.neg_lookahead(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?!", ")", true, body)
+}
+
+/// Appends a negative lookahead for an escaped literal; requires the PCRE engine.
+pub fn Builder.neg_lookahead_lit(mut p: Builder, text: str) {
+    let part = regex_builder.lit(text)
+    merge_error(mut p.err, part.err)
+    p.out.push_str("(?!")
+    p.out.push_str(part.src)
+    p.out.push_byte(')')
+    p.needs_pcre = true
+    if p.count == 0 { p.last_prec = .Atom } else { p.last_prec = .Seq }
+    p.count += 1
+}
+
+/// Appends a positive lookbehind; requires the PCRE engine.
+pub fn Builder.lookbehind(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?<=", ")", true, body)
+}
+
+/// Appends a negative lookbehind; requires the PCRE engine.
+pub fn Builder.neg_lookbehind(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?<!", ")", true, body)
+}
+
+/// Appends the start-of-current-search anchor `\G`; requires the PCRE engine.
+pub fn Builder.start_of_match(mut p: Builder) {
+    push_exact(mut p, "\\G", .Quantified, true)
+}
+
+/// Appends the before-final-newline end anchor `\Z`; requires the PCRE engine.
+pub fn Builder.end_of_input_before_newline(mut p: Builder) {
+    push_exact(mut p, "\\Z", .Quantified, true)
+}
+
+/// Appends the match-start reset `\K`; requires the PCRE engine.
+pub fn Builder.reset_match_start(mut p: Builder) {
+    push_exact(mut p, "\\K", .Quantified, true)
+}
+
+/// Appends one extended grapheme cluster `\X`; requires the PCRE engine.
+pub fn Builder.grapheme(mut p: Builder) {
+    push_exact(mut p, "\\X", .Atom, true)
+}
+
+/// Appends `\\A`.
+pub fn Builder.start_of_input(mut p: Builder) {
+    push_exact(mut p, "\\A", .Quantified, false)
+}
+
+/// Appends `\\z`.
+pub fn Builder.end_of_input(mut p: Builder) {
+    push_exact(mut p, "\\z", .Quantified, false)
+}
+
+/// Appends `^`.
+pub fn Builder.start_of_line(mut p: Builder) {
+    push_exact(mut p, "^", .Quantified, false)
+}
+
+/// Appends `$`.
+pub fn Builder.end_of_line(mut p: Builder) {
+    push_exact(mut p, "$", .Quantified, false)
+}
+
+/// Appends `\\b`.
+pub fn Builder.word_boundary(mut p: Builder) {
+    push_exact(mut p, "\\b", .Quantified, false)
+}
+
+/// Appends `\\B`.
+pub fn Builder.non_word_boundary(mut p: Builder) {
+    push_exact(mut p, "\\B", .Quantified, false)
+}
+
+/// Appends a numbered backreference after validating `index`; requires the PCRE engine.
+pub fn Builder.backref(mut p: Builder, index: u64) {
+    if index == 0 {
+        record_error(mut p.err, .InvalidBackref { index })
+    }
+    push_exact(mut p, "\\$index", .Atom, true)
+}
+
+/// Appends a named backreference after validating `name`; requires the PCRE engine.
+pub fn Builder.backref_named(mut p: Builder, name: str) {
+    if !is_valid_group_name(name) {
+        record_error(mut p.err, .InvalidGroupName { name: name.clone() })
+    }
+    push_exact(mut p, "\\k<$name>", .Atom, true)
+}
+
+/// Appends a case-insensitive scoped group.
+pub fn Builder.case_insensitive(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?i:", ")", false, body)
+}
+
+/// Appends a case-sensitive scoped group.
+pub fn Builder.case_sensitive(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?-i:", ")", false, body)
+}
+
+/// Appends a dot-all scoped group.
+pub fn Builder.dot_all(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?s:", ")", false, body)
+}
+
+/// Appends a multiline scoped group.
+pub fn Builder.multiline(mut p: Builder, body: (mut Builder) -> ()) {
+    wrapped_body(mut p, "(?m:", ")", false, body)
+}
+
+/// Appends a scoped-flags group after validating the flag string.
+pub fn Builder.flags(mut p: Builder, flags: str, body: (mut Builder) -> ()) {
+    if !is_valid_flags(flags) {
+        record_error(mut p.err, .InvalidFlags { flags: flags.clone() })
+    }
+    wrapped_body(mut p, "(?$flags:", ")", false, body)
+}
+
+/// Adds a branch built by `body` to this alternation.
+pub fn ChoiceBuilder.alt(mut c: ChoiceBuilder, body: (mut Builder) -> ()) {
+    let sub = build(body)
+    c.alts.push(move sub)
+}
+
+/// Adds an escaped-literal branch to this alternation.
+pub fn ChoiceBuilder.lit(mut c: ChoiceBuilder, text: str) {
+    c.alts.push(regex_builder.lit(text))
+}
+
+/// Adds an existing pattern as a branch of this alternation.
+pub fn ChoiceBuilder.add(mut c: ChoiceBuilder, pat: Pat) {
+    if pat.needs_pcre { c.needs_pcre = true }
+    if pat.has_class_set_ops { c.has_class_set_ops = true }
+    merge_error(mut c.err, pat.err)
+    c.alts.push(pat.clone())
+}
+
+/// Appends one nested positive or negated class operand.
+priv fn class_nested_operand(mut cc: ClassBuilder, negated: bool, body: (mut ClassBuilder) -> ()) {
+    let part = if negated { regex_builder.negated_char_class(body) } else { regex_builder.char_class(body) }
+    merge_error(mut cc.err, part.err)
+    cc.out.push_str(part.src)
+    if part.has_class_set_ops { cc.has_class_set_ops = true }
+    cc.count += 1
+}
+
+/// Appends one nested positive class operand.
+pub fn ClassBuilder.nested(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_nested_operand(mut cc, false, body)
+}
+
+/// Appends one nested negated class operand.
+pub fn ClassBuilder.nested_negated(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_nested_operand(mut cc, true, body)
+}
+
+/// Appends one class-set operation and nested operand.
+priv fn class_set_operand(mut cc: ClassBuilder, op: str, negated: bool, body: (mut ClassBuilder) -> ()) {
+    if cc.count == 0 {
+        record_error(mut cc.err, .EmptyClass)
+    }
+    let part = if negated { regex_builder.negated_char_class(body) } else { regex_builder.char_class(body) }
+    merge_error(mut cc.err, part.err)
+    cc.out.push_str(op)
+    cc.out.push_str(part.src)
+    cc.has_class_set_ops = true
+    if part.has_class_set_ops { cc.has_class_set_ops = true }
+}
+
+/// Intersects the current class with a nested positive class (`&&[...]`).
+pub fn ClassBuilder.intersect(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_set_operand(mut cc, "&&", false, body)
+}
+
+/// Intersects the current class with a nested negated class (`&&[^...]`).
+pub fn ClassBuilder.intersect_negated(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_set_operand(mut cc, "&&", true, body)
+}
+
+/// Subtracts a nested positive class from the current class (`--[...]`).
+pub fn ClassBuilder.subtract(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_set_operand(mut cc, "--", false, body)
+}
+
+/// Subtracts a nested negated class from the current class (`--[^...]`).
+pub fn ClassBuilder.subtract_negated(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_set_operand(mut cc, "--", true, body)
+}
+
+/// Symmetric-differences the current class with a nested positive class (`~~[...]`).
+pub fn ClassBuilder.symmetric_diff(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_set_operand(mut cc, "~~", false, body)
+}
+
+/// Symmetric-differences the current class with a nested negated class (`~~[^...]`).
+pub fn ClassBuilder.symmetric_diff_negated(mut cc: ClassBuilder, body: (mut ClassBuilder) -> ()) {
+    class_set_operand(mut cc, "~~", true, body)
+}
+
+/// Adds every scalar in `chars` to this character class.
+pub fn ClassBuilder.any_of(mut cc: ClassBuilder, chars: str) {
+    if chars.is_empty() { return }
+    escape_class_chars(mut cc.out, chars)
+    cc.count += 1
+}
+
+/// Adds a Unicode-scalar range to this character class.
+pub fn ClassBuilder.range(mut cc: ClassBuilder, lo: u32, hi: u32) {
+    let body = try {
+        class_range_body(lo, hi)?
+    } catch {
+        e => {
+            record_error(mut cc.err, e)
+            ""
+        },
+    }
+    if body.is_empty() { return }
+    cc.out.push_str(body)
+    cc.count += 1
+}
+
+/// Adds `\\s` to this character class.
+pub fn ClassBuilder.whitespace(mut cc: ClassBuilder) {
+    cc.out.push_str("\\s")
+    cc.count += 1
+}
+
+/// Adds `\\S` to this character class.
+pub fn ClassBuilder.non_whitespace(mut cc: ClassBuilder) {
+    cc.out.push_str("\\S")
+    cc.count += 1
+}
+
+/// Adds `\\d` to this character class.
+pub fn ClassBuilder.digit(mut cc: ClassBuilder) {
+    cc.out.push_str("\\d")
+    cc.count += 1
+}
+
+/// Adds `\\D` to this character class.
+pub fn ClassBuilder.non_digit(mut cc: ClassBuilder) {
+    cc.out.push_str("\\D")
+    cc.count += 1
+}
+
+/// Adds `\\w` to this character class.
+pub fn ClassBuilder.word(mut cc: ClassBuilder) {
+    cc.out.push_str("\\w")
+    cc.count += 1
+}
+
+/// Adds `\\W` to this character class.
+pub fn ClassBuilder.non_word(mut cc: ClassBuilder) {
+    cc.out.push_str("\\W")
+    cc.count += 1
+}
+
+/// Adds a positive Unicode property escape to this character class.
+pub fn ClassBuilder.unicode_prop(mut cc: ClassBuilder, prop: str) {
+    if prop.is_empty() {
+        record_error(mut cc.err, .InvalidProperty { name: "" })
+        return
+    }
+    cc.out.push_str("\\p{$prop}")
+    cc.count += 1
+}
+
+/// Adds a negative Unicode property escape to this character class.
+pub fn ClassBuilder.not_unicode_prop(mut cc: ClassBuilder, prop: str) {
+    if prop.is_empty() {
+        record_error(mut cc.err, .InvalidProperty { name: "" })
+        return
+    }
+    cc.out.push_str("\\P{$prop}")
+    cc.count += 1
+}

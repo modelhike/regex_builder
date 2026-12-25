@@ -1,0 +1,30 @@
+# Blood local state and fetched packages
+.blood/
+private/
+
+# Local build outputs
+bin/
+artifacts/
+out/
+modelhike-output/
+*.exe
+*.dll
+*.dylib
+*.so
+*.a
+*.lib
+*.exp
+*.pdb
+*.o
+*.obj
+*.ll
+*.bc
+*.wasm
+*.dSYM/
+
+# Blood profiling output
+blood-profile*
+*.self-profile.json
+
+# OS metadata
+.DS_Store

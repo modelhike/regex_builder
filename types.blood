@@ -1,0 +1,177 @@
+namespace regex_builder
+
+/// Precedence of a finished pattern fragment, used only to add the smallest safe number of
+/// non-capturing groups when fragments are composed or quantified.
+@derive(Copy, Eq)
+pub enum Prec {
+    /// One unquantified atom, safe to quantify directly.
+    Atom,
+    /// An already-quantified atom or zero-width assertion, safe in a sequence.
+    Quantified,
+    /// A concatenation or empty fragment, which needs grouping before quantification.
+    Seq,
+    /// An alternation, which needs grouping inside both sequences and quantifiers.
+    Alt,
+}
+
+/// Greedy, lazy, or possessive repetition behavior.
+@derive(Copy, Eq)
+pub enum QuantMode {
+    /// The engine prefers the longest repetition first.
+    Eager,
+    /// The engine prefers the shortest repetition first.
+    Reluctant,
+    /// The repetition never gives back input once consumed; this requires the PCRE engine.
+    Possessive,
+}
+
+/// The regex engine selected for compilation.
+@derive(Copy, Eq)
+pub enum Engine {
+    /// Use the linear engine unless the pattern requires PCRE-only syntax.
+    Auto,
+    /// Require `pkg/regex`'s linear-time matcher.
+    Linear,
+    /// Require the bounded-backtracking PCRE-compatible matcher.
+    Pcre,
+}
+
+/// Pattern grammar accepted by the linear compiler.
+@derive(Copy, Eq)
+pub enum Dialect {
+    /// Default `pkg/regex` syntax.
+    Default,
+    /// POSIX.1-2017 Extended Regular Expressions.
+    PosixEre,
+    /// POSIX.1-2017 Basic Regular Expressions.
+    PosixBre,
+}
+
+/// Compilation and matching options.
+@derive(Copy, Eq)
+pub struct Options {
+    /// The engine selected for compilation.
+    pub engine: Engine = .Auto,
+    /// Match letters without regard to case.
+    pub case_insensitive: bool = false,
+    /// Make `^` and `$` line anchors.
+    pub multi_line: bool = false,
+    /// Make `.` match newlines as well as other scalars.
+    pub dot_all: bool = false,
+    /// Use Unicode scalar semantics.
+    pub unicode: bool = true,
+    /// Read POSIX bracket classes as Unicode properties where the dialect supports them.
+    pub ucp: bool = false,
+    /// Wrap the linear pattern in whole-word boundaries.
+    pub word: bool = false,
+    /// Use CRLF-aware line endings in the PCRE engine.
+    pub crlf: bool = false,
+    /// Prefer leftmost-longest spans where the engine supports them.
+    pub longest: bool = false,
+    /// Pattern grammar used by the linear compiler.
+    pub dialect: Dialect = .Default,
+}
+
+/// A half-open byte span in a haystack.
+@derive(Copy, Eq)
+pub struct Span {
+    /// Inclusive starting byte offset.
+    pub lo: u64,
+    /// Exclusive ending byte offset.
+    pub hi: u64,
+}
+
+/// A validation or compilation failure reported by this package.
+@derive(Eq)
+pub enum BuildError {
+    /// The underlying regex engine refused a pattern byte range.
+    Refused { from: u64, to: u64, why: str },
+    /// A repetition lower bound exceeded its upper bound.
+    InvalidRepeat { min: u64, max: u64 },
+    /// A character-class range lower scalar exceeded its upper scalar.
+    InvalidRange { lo: u32, hi: u32 },
+    /// A value is not a Unicode scalar.
+    InvalidScalar { code: u32 },
+    /// An alternation was finished without branches.
+    EmptyChoice,
+    /// A character class was finished without members.
+    EmptyClass,
+    /// A capture or backreference name is not a valid identifier.
+    InvalidGroupName { name: str },
+    /// A numbered backreference is less than one.
+    InvalidBackref { index: u64 },
+    /// An inline-flag string is malformed.
+    InvalidFlags { flags: str },
+    /// A Unicode property name is malformed or empty.
+    InvalidProperty { name: str },
+    /// The selected engine cannot implement this pattern combination.
+    IncompatibleEngine { why: str },
+    /// The PCRE engine exhausted its bounded matching budget.
+    MatchLimitExceeded,
+}
+
+/// An immutable regular-expression fragment plus the metadata needed to compose it safely.
+pub struct Pat {
+    priv src: str,
+    priv prec: Prec,
+    priv needs_pcre: bool,
+    priv has_class_set_ops: bool = false,
+    priv err: Option<BuildError>,
+}
+
+/// Borrows the pattern text.
+pub fn Pat.as_str(p: Pat) -> view str {
+    p.src
+}
+
+/// Returns an owned copy of the pattern text.
+pub fn Pat.pattern(p: Pat) -> str {
+    p.src.clone()
+}
+
+/// Whether this fragment uses syntax that requires the PCRE engine.
+pub fn Pat.requires_pcre(p: Pat) -> bool {
+    p.needs_pcre
+}
+
+/// Whether this fragment is the empty pattern.
+pub fn Pat.is_empty(p: Pat) -> bool {
+    p.src.is_empty()
+}
+
+/// Fails with the first construction error recorded in this fragment, if any.
+pub fn Pat.validate(p: Pat) fails { BuildError } {
+    if p.err is .Some(e) {
+        fail e.clone()
+    }
+}
+
+/// Returns this fragment anchored to the complete input.
+pub fn Pat.whole(p: Pat) -> Pat {
+    Pat {
+        src: "\\A(?:${p.src})\\z",
+        prec: .Seq,
+        needs_pcre: p.needs_pcre,
+        has_class_set_ops: p.has_class_set_ops,
+        err: clone_error(p.err),
+    }
+}
+
+/// Returns this fragment anchored to the start of input.
+pub fn Pat.prefix(p: Pat) -> Pat {
+    Pat {
+        src: "\\A(?:${p.src})",
+        prec: .Seq,
+        needs_pcre: p.needs_pcre,
+        has_class_set_ops: p.has_class_set_ops,
+        err: clone_error(p.err),
+    }
+}
+
+/// Clones an optional construction error.
+priv fn clone_error(err: Option<BuildError>) -> Option<BuildError> {
+    match err {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+}

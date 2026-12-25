@@ -1,0 +1,1582 @@
+namespace regex_builder
+
+/// How a compiled pattern is anchored.
+@derive(Copy, Eq)
+priv enum AnchorMode {
+    Unanchored,
+    Whole,
+    Prefix,
+}
+
+/// The concrete compiled engine inside a `Regex`.
+priv enum Backend {
+    Linear { matcher: regex.Matcher },
+    Pcre { matcher: regex.PcreMatcher },
+}
+
+/// One normalized match. Group zero is the full match and groups one onward are captures.
+pub struct Match {
+    priv full: Span,
+    priv groups: Vec<Option<Span>>,
+    priv names: Vec<str>,
+}
+
+/// A compiled regular expression. The same value searches unanchored input, exact whole input,
+/// or input prefixes without rebuilding its primary compiled backend.
+pub struct Regex {
+    priv pattern: str,
+    priv options: Options,
+    priv mode: AnchorMode,
+    priv backend: Backend,
+    priv names: Vec<str>,
+    priv has_names: bool,
+    priv drop_anchor_group: bool,
+}
+
+/// Converts an engine span to this package's span type.
+priv fn convert_span(sp: regex.Span) -> Span {
+    Span { lo: sp.lo, hi: sp.hi }
+}
+
+/// Converts an optional engine span to this package's span type.
+priv fn convert_opt_span(sp: Option<regex.Span>) -> Option<Span> {
+    match sp {
+        .Some(value) => .Some(convert_span(value)),
+        .None => .None,
+    }
+}
+
+/// Converts linear-engine capture slots to normalized spans.
+priv fn convert_linear_groups(caps: regex.Captures) -> Vec<Option<Span>> {
+    let out = Vec.with_capacity<Option<Span>>(caps.len())
+    for i in 0..caps.len() {
+        out.push(convert_opt_span(caps.get(i)))
+    }
+    out
+}
+
+/// Converts PCRE capture slots to normalized spans.
+priv fn convert_pcre_groups(caps: Vec<Option<regex.Span>>) -> Vec<Option<Span>> {
+    let out = Vec.with_capacity<Option<Span>>(caps.len())
+    for item in caps {
+        out.push(convert_opt_span(item))
+    }
+    out
+}
+
+/// The full span in a normalized capture vector.
+priv fn full_span(groups: Vec<Option<Span>>) -> Span {
+    groups[0] ?? Span { lo: 0, hi: 0 }
+}
+
+/// Builds a normalized match from capture groups and an explicit name table.
+priv fn make_match(move groups: Vec<Option<Span>>, move names: Vec<str>) -> Match {
+    let full = full_span(groups)
+    Match { full, groups, names }
+}
+
+/// Builds a normalized match, cloning the name table only when the pattern actually has names.
+priv fn make_match_for(r: Regex, move groups: Vec<Option<Span>>) -> Match {
+    let names = if r.has_names { r.names.clone() } else { Vec.new<str>() }
+    make_match(move groups, move names)
+}
+
+/// Removes the synthetic outer capture used to anchor POSIX-dialect patterns.
+priv fn drop_outer_group(move groups: Vec<Option<Span>>) -> Vec<Option<Span>> {
+    if groups.len() <= 1 { return groups }
+    let out = Vec.with_capacity<Option<Span>>(groups.len() - 1)
+    for i in 0..groups.len() {
+        if i != 1 { out.push(groups[i]) }
+    }
+    out
+}
+
+/// Normalizes backend capture groups for this regex.
+priv fn normalize_groups_for(r: Regex, move groups: Vec<Option<Span>>) -> Vec<Option<Span>> {
+    if r.drop_anchor_group {
+        drop_outer_group(move groups)
+    } else {
+        groups
+    }
+}
+
+/// Maps the underlying engine's refusal into a builder error.
+priv fn map_refused(move err: regex.Refused) -> BuildError {
+    .Refused { from: err.from, to: err.to, why: err.why }
+}
+
+/// Compiles a final pattern with the linear engine.
+priv fn compile_linear_final(pattern: str, options: Options) -> regex.Matcher fails { BuildError } {
+    try {
+        regex.Matcher.compile(
+            pattern,
+            regex.CompileOptions {
+                unicode: options.unicode,
+                ucp: options.ucp,
+                word: options.word,
+                budget: regex.BudgetMode.Runtime,
+                longest: options.longest,
+                dialect: match options.dialect {
+                    .Default => regex.Dialect.Default,
+                    .PosixEre => regex.Dialect.PosixEre,
+                    .PosixBre => regex.Dialect.PosixBre,
+                },
+            },
+        )?
+    } catch {
+        e => fail map_refused(move e),
+    }
+}
+
+/// Compiles a final pattern with the PCRE engine.
+priv fn compile_pcre_final(pattern: str, options: Options) -> regex.PcreMatcher fails { BuildError } {
+    try {
+        regex.compile_pcre_with(
+            pattern,
+            regex.PcreOptions {
+                case_insensitive: options.case_insensitive,
+                multi_line: options.multi_line,
+                dot_all: options.dot_all,
+                crlf: options.crlf,
+                need_captures: true,
+            },
+        )?
+    } catch {
+        e => fail map_refused(move e),
+    }
+}
+
+/// Copies backend capture names into the normalized name table whose slot zero is empty.
+priv fn normalized_names(names: [str], skip_first: bool) -> Vec<str> {
+    let out = Vec.with_capacity<str>(names.len() + 1)
+    out.push("")
+    let start: u64 = if skip_first && names.len() > 0 { 1 } else { 0 }
+    for i in start..names.len() {
+        out.push(names[i].clone())
+    }
+    out
+}
+
+/// Whether a normalized name table contains at least one non-empty explicit capture name.
+priv fn contains_names(names: Vec<str>) -> bool {
+    for i in 1..names.len() {
+        if !names[i].is_empty() { return true }
+    }
+    false
+}
+
+/// Finishes a linear-backend compiled regex.
+priv fn finish_linear(move matcher: regex.Matcher, pattern: str, options: Options, mode: AnchorMode, drop_anchor_group: bool) -> Regex {
+    let names = normalized_names(matcher.capture_names(), drop_anchor_group)
+    let has_names = contains_names(names)
+    Regex {
+        pattern: pattern.clone(),
+        options,
+        mode,
+        backend: .Linear { matcher },
+        names,
+        has_names,
+        drop_anchor_group,
+    }
+}
+
+/// Finishes a PCRE-backend compiled regex.
+priv fn finish_pcre(move matcher: regex.PcreMatcher, pattern: str, options: Options, mode: AnchorMode) -> Regex {
+    let names = normalized_names(matcher.capture_names(), false)
+    let has_names = contains_names(names)
+    Regex {
+        pattern: pattern.clone(),
+        options,
+        mode,
+        backend: .Pcre { matcher },
+        names,
+        has_names,
+        drop_anchor_group: false,
+    }
+}
+
+/// Compiles a fully rendered pattern, with automatic-engine fallback to PCRE when the linear
+/// engine refuses syntax that only PCRE can implement.
+priv fn compile_final(pattern: str, metadata_needs_pcre: bool, has_class_set_ops: bool, options: Options, mode: AnchorMode) -> Regex fails { BuildError } {
+    let needs_pcre = metadata_needs_pcre || regex.needs_pcre(pattern)
+    if has_class_set_ops && (options.engine is .Pcre || needs_pcre) {
+        fail .IncompatibleEngine { why: "character-class set operations require the linear engine and cannot be combined with PCRE-only syntax" }
+    }
+    if !(options.dialect is .Default) && (options.engine is .Pcre || needs_pcre) {
+        fail .IncompatibleEngine { why: "POSIX dialects are supported only by the linear engine" }
+    }
+    let use_pcre = if options.engine is .Pcre {
+        true
+    } else if options.engine is .Linear {
+        false
+    } else {
+        needs_pcre
+    }
+    if !use_pcre {
+        let linear = try compile_linear_final(pattern, options)
+        match move linear {
+            .Ok(matcher) => return finish_linear(move matcher, pattern, options, mode, !(options.dialect is .Default) && !(mode is .Unanchored)),
+            .Err(err) => {
+                if options.engine is .Linear
+                    || !(options.dialect is .Default)
+                    || !(regex.needs_pcre(pattern) || regex.pcre_only_semantics(pattern)) {
+                    fail err
+                }
+            },
+        }
+    }
+    let matcher = compile_pcre_final(pattern, options)?
+    finish_pcre(move matcher, pattern, options, mode)
+}
+
+/// Applies compile-time inline flags to a pattern body.
+priv fn apply_inline_flags(src: str, options: Options) -> str {
+    if !(options.dialect is .Default) { return src.clone() }
+    let flags = ""
+    if options.case_insensitive { flags.push_byte('i') }
+    if options.multi_line { flags.push_byte('m') }
+    if options.dot_all { flags.push_byte('s') }
+    if !options.unicode { flags.push("-u") }
+    if flags.is_empty() {
+        src.clone()
+    } else {
+        "(?$flags:$src)"
+    }
+}
+
+/// Applies the requested anchor mode to a pattern body.
+priv fn apply_anchor_mode(src: str, mode: AnchorMode, dialect: Dialect) -> str {
+    if mode is .Unanchored { return src.clone() }
+    if dialect is .PosixEre {
+        if mode is .Whole { return "^($src)$" }
+        return "^($src)"
+    }
+    if dialect is .PosixBre {
+        if mode is .Whole { return "^\\($src\\)$" }
+        return "^\\($src\\)"
+    }
+    if mode is .Whole {
+        "\\A(?:$src)\\z"
+    } else {
+        "\\A(?:$src)"
+    }
+}
+
+/// Validates and compiles a pattern fragment with options and an anchor mode.
+priv fn compile_internal(p: Pat, options: Options, mode: AnchorMode) -> Regex fails { BuildError } {
+    p.validate()?
+    let flagged = apply_inline_flags(p.src, options)
+    let final_pattern = apply_anchor_mode(flagged, mode, options.dialect)
+    compile_final(final_pattern, p.needs_pcre, p.has_class_set_ops || has_class_set_ops_pattern(final_pattern), options, mode)?
+}
+
+/// Compiles this fragment for ordinary leftmost-first searching.
+pub fn Pat.compile(p: Pat) -> Regex fails { BuildError } {
+    compile_internal(p, Options {}, .Unanchored)?
+}
+
+/// Compiles this fragment with explicit options.
+pub fn Pat.compile_with(p: Pat, options: Options) -> Regex fails { BuildError } {
+    compile_internal(p, options, .Unanchored)?
+}
+
+/// Compiles this fragment anchored to the complete input.
+pub fn Pat.compile_whole(p: Pat) -> Regex fails { BuildError } {
+    compile_internal(p, Options {}, .Whole)?
+}
+
+/// Compiles this fragment anchored to the complete input with explicit options.
+pub fn Pat.compile_whole_with(p: Pat, options: Options) -> Regex fails { BuildError } {
+    compile_internal(p, options, .Whole)?
+}
+
+/// Compiles this fragment anchored to the start of input.
+pub fn Pat.compile_prefix(p: Pat) -> Regex fails { BuildError } {
+    compile_internal(p, Options {}, .Prefix)?
+}
+
+/// Compiles this fragment anchored to the start of input with explicit options.
+pub fn Pat.compile_prefix_with(p: Pat, options: Options) -> Regex fails { BuildError } {
+    compile_internal(p, options, .Prefix)?
+}
+
+/// Returns capture spans from either backend at or after byte `from`.
+priv fn captures_at_backend(r: Regex, hay: str, from: u64) -> Option<Match> {
+    match r.backend {
+        .Linear { matcher } => {
+            match matcher.captures_at(hay, from) {
+                .Some(caps) => {
+                    let groups = convert_linear_groups(caps)
+                    .Some(make_match_for(r, move normalize_groups_for(r, move groups)))
+                },
+                .None => .None,
+            }
+        },
+        .Pcre { matcher } => {
+            match matcher.captures_at(hay, from) {
+                .Some(caps) => {
+                    let groups = convert_pcre_groups(caps)
+                    .Some(make_match_for(r, move normalize_groups_for(r, move groups)))
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// The span of the full match.
+pub fn Match.span(m: Match) -> Span {
+    m.full
+}
+
+/// Borrows the full matched text from `hay`.
+pub fn Match.text(m: Match, hay: str) -> view str from { hay } {
+    hay[m.full.lo..m.full.hi]
+}
+
+/// Returns an owned copy of the full matched text.
+pub fn Match.text_owned(m: Match, hay: str) -> str {
+    hay[m.full.lo..m.full.hi]
+}
+
+/// Copies a string view into independently owned inline/heap storage in one pass.
+@inline(always)
+priv fn copy_str_view(v: view str) -> str {
+    v
+}
+
+/// Number of groups including group zero.
+pub fn Match.group_count(m: Match) -> u64 {
+    m.groups.len()
+}
+
+/// The span of capture group `idx`, where zero is the full match.
+pub fn Match.group_span(m: Match, idx: u64) -> Option<Span> {
+    if idx >= m.groups.len() {
+        .None
+    } else {
+        m.groups[idx]
+    }
+}
+
+/// Borrows capture group `idx` from `hay`, where zero is the full match.
+pub fn Match.group(m: Match, idx: u64, hay: str) -> Option<view str> from { hay } {
+    let .Some(sp) = m.group_span(idx) else { return .None }
+    .Some(hay[sp.lo..sp.hi])
+}
+
+/// Returns an owned copy of capture group `idx`, where zero is the full match.
+pub fn Match.group_owned(m: Match, idx: u64, hay: str) -> Option<str> {
+    let .Some(sp) = m.group_span(idx) else { return .None }
+    .Some(copy_str_view(hay[sp.lo..sp.hi]))
+}
+
+/// The span of the first capture group named `name`.
+pub fn Match.named_span(m: Match, name: str) -> Option<Span> {
+    for i in 1..m.names.len() {
+        if m.names[i] == name {
+            return m.group_span(i)
+        }
+    }
+    .None
+}
+
+/// Borrows the first capture group named `name` from `hay`.
+pub fn Match.named(m: Match, name: str, hay: str) -> Option<view str> from { hay } {
+    let .Some(sp) = m.named_span(name) else { return .None }
+    .Some(hay[sp.lo..sp.hi])
+}
+
+/// Returns an owned copy of the first capture group named `name`.
+pub fn Match.named_owned(m: Match, name: str, hay: str) -> Option<str> {
+    let .Some(sp) = m.named_span(name) else { return .None }
+    .Some(copy_str_view(hay[sp.lo..sp.hi]))
+}
+
+/// Returns the one-based capture-group index for `name`, without cloning the name table.
+pub fn Regex.capture_index(r: Regex, name: str) -> Option<u64> {
+    for i in 1..r.names.len() {
+        if r.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The span of capture `name` in normalized match `m`.
+pub fn Regex.named_span(r: Regex, m: Match, name: str) -> Option<Span> {
+    let .Some(idx) = r.capture_index(name) else { return .None }
+    m.group_span(idx)
+}
+
+/// Borrows capture `name` in normalized match `m` from `hay`.
+pub fn Regex.named(r: Regex, m: Match, name: str, hay: str) -> Option<view str> from { hay } {
+    let .Some(sp) = r.named_span(m, name) else { return .None }
+    .Some(hay[sp.lo..sp.hi])
+}
+
+/// Borrows capture `name` in normalized match `m` from raw bytes.
+pub fn Regex.named_bytes(r: Regex, m: Match, name: str, hay: [u8]) -> Option<[u8]> from { hay } {
+    let .Some(sp) = r.named_span(m, name) else { return .None }
+    .Some(hay[sp.lo..sp.hi])
+}
+
+/// Borrows the full matched bytes from `hay`.
+pub fn Match.bytes(m: Match, hay: [u8]) -> [u8] from { hay } {
+    hay[m.full.lo..m.full.hi]
+}
+
+/// Borrows capture group `idx` from raw bytes.
+pub fn Match.group_bytes(m: Match, idx: u64, hay: [u8]) -> Option<[u8]> from { hay } {
+    let .Some(sp) = m.group_span(idx) else { return .None }
+    .Some(hay[sp.lo..sp.hi])
+}
+
+/// Borrows the first capture group named `name` from raw bytes.
+pub fn Match.named_bytes(m: Match, name: str, hay: [u8]) -> Option<[u8]> from { hay } {
+    let .Some(sp) = m.named_span(name) else { return .None }
+    .Some(hay[sp.lo..sp.hi])
+}
+
+/// Borrows the final anchored pattern text passed to the backend.
+pub fn Regex.pattern(r: Regex) -> view str {
+    r.pattern
+}
+
+/// Whether this value uses the PCRE backend.
+pub fn Regex.is_pcre(r: Regex) -> bool {
+    r.backend is .Pcre { .. }
+}
+
+/// Returns explicit capture names in one-based open-paren order; unnamed groups are empty strings.
+pub fn Regex.capture_names(r: Regex) -> [str] {
+    let all = r.names.view_of()
+    all[1..all.len()]
+}
+
+/// Finds a span with either backend.
+priv fn backend_find_bytes(backend: Backend, bytes: [u8], from: u64) -> Option<regex.Span> {
+    match backend {
+        .Linear { matcher } => matcher.find_bytes_at(bytes, from),
+        .Pcre { matcher } => matcher.find_at(bytes, from),
+    }
+}
+
+/// Returns the exact whole-input span, consulting an exact compiled copy when ordered
+/// alternation first reports only a shorter prefix.
+priv fn whole_span_bytes_impl(r: Regex, bytes: [u8]) -> Option<regex.Span> {
+    if r.mode is .Whole {
+        return backend_find_bytes(r.backend, bytes, 0)
+    }
+    match backend_find_bytes(r.backend, bytes, 0) {
+        .Some(sp) => if sp.lo == 0 && sp.hi == bytes.len() { return .Some(sp) },
+        .None => return .None,
+    }
+    match r.backend {
+        .Linear { matcher } => {
+            if !regex.matches_bytes(matcher, bytes) { return .None }
+            return .Some(regex.Span { lo: 0, hi: bytes.len() })
+        },
+        .Pcre { .. } => (),
+    }
+    let .Some(exact) = compile_exact_copy(r) else { return .None }
+    backend_find_bytes(exact.backend, bytes, 0)
+}
+
+/// Whether the pattern matches anywhere in `hay`.
+pub fn Regex.is_match(r: Regex, hay: str) -> bool {
+    r.is_match_bytes(hay)
+}
+
+/// Whether the pattern matches anywhere in raw bytes `bytes`.
+pub fn Regex.is_match_bytes(r: Regex, bytes: [u8]) -> bool {
+    match r.backend {
+        .Linear { matcher } => regex.is_match_bytes(matcher, bytes),
+        .Pcre { matcher } => matcher.is_match(bytes),
+    }
+}
+
+/// Whether the pattern matches all of `hay` exactly.
+pub fn Regex.is_whole_match(r: Regex, hay: str) -> bool {
+    r.is_whole_match_bytes(hay)
+}
+
+/// Whether the pattern matches all raw bytes exactly.
+pub fn Regex.is_whole_match_bytes(r: Regex, bytes: [u8]) -> bool {
+    match r.backend {
+        .Linear { matcher } => regex.matches_bytes(matcher, bytes),
+        .Pcre { matcher } => {
+            if r.mode is .Whole {
+                matcher.is_match(bytes)
+            } else {
+                whole_span_bytes_impl(r, bytes) is .Some(_)
+            }
+        },
+    }
+}
+
+/// Whether the pattern matches a prefix starting at byte zero of `hay`.
+pub fn Regex.is_prefix_match(r: Regex, hay: str) -> bool {
+    r.is_prefix_match_bytes(hay)
+}
+
+/// Whether the pattern matches a prefix starting at byte zero of raw bytes.
+pub fn Regex.is_prefix_match_bytes(r: Regex, bytes: [u8]) -> bool {
+    match r.backend {
+        .Linear { matcher } => {
+            if r.mode is .Prefix {
+                regex.is_match_bytes(matcher, bytes)
+            } else {
+                match matcher.find_bytes_at(bytes, 0) {
+                    .Some(sp) => sp.lo == 0,
+                    .None => false,
+                }
+            }
+        },
+        .Pcre { matcher } => {
+            if r.mode is .Prefix {
+                matcher.is_match(bytes)
+            } else {
+                match matcher.find_at(bytes, 0) {
+                    .Some(sp) => sp.lo == 0,
+                    .None => false,
+                }
+            }
+        },
+    }
+}
+
+/// Returns the first leftmost match anywhere in `hay`.
+pub fn Regex.first_match(r: Regex, hay: str) -> Option<Match> {
+    captures_at_backend(r, hay, 0)
+}
+
+/// Returns the first leftmost match at or after byte `from`.
+pub fn Regex.first_match_at(r: Regex, hay: str, from: u64) -> Option<Match> {
+    captures_at_backend(r, hay, from)
+}
+
+/// Compiles an exact-input copy of this regex for the rare case where an unanchored leftmost-first
+/// match does not already expose the exact whole span.
+priv fn compile_exact_copy(r: Regex) -> Option<Regex> {
+    let forced = r.options
+    forced.engine = if r.is_pcre() { Engine.Pcre } else { Engine.Linear }
+    let posix = !(r.options.dialect is .Default)
+    let anchored = if r.mode is .Prefix {
+        let exact = r.pattern.clone()
+        exact.push(if posix { "$" } else { "\\z" })
+        exact
+    } else if posix {
+        apply_anchor_mode(r.pattern, .Whole, r.options.dialect)
+    } else {
+        "\\A(?:${r.pattern})\\z"
+    }
+    let compiled = try compile_final(anchored, r.is_pcre(), false, forced, if posix { .Whole } else { .Unanchored })
+    match move compiled {
+        .Ok(rx) => .Some(rx),
+        .Err(_) => .None,
+    }
+}
+
+/// Builds the group-zero-only match for a linear regex already proven to cover the input.
+priv fn uncaptured_whole_match(r: Regex, len: u64) -> Match {
+    let groups = Vec.with_capacity<Option<Span>>(1)
+    groups.push(.Some(Span { lo: 0, hi: len }))
+    make_match_for(r, move groups)
+}
+
+/// Returns a match only when it covers all of `hay`. This is exact even for ordered alternations
+/// such as `a|ab`: if the fast search stops at the shorter alternative, a whole-anchored backend
+/// is compiled and consulted instead of returning an approximate result.
+pub fn Regex.whole_match(r: Regex, hay: str) -> Option<Match> {
+    if r.mode is .Whole {
+        return r.first_match(hay)
+    }
+    let first = r.first_match_at(hay, 0)
+    match move first {
+        .Some(m) => {
+            let sp = m.span()
+            if sp.lo == 0 && sp.hi == hay.len() {
+                return .Some(move m)
+            }
+        },
+        .None => return .None,
+    }
+    match r.backend {
+        .Linear { matcher } => {
+            if !regex.matches_bytes(matcher, hay) { return .None }
+            if r.names.len() == 1 { return .Some(uncaptured_whole_match(r, hay.len())) }
+        },
+        .Pcre { .. } => (),
+    }
+    let .Some(exact) = compile_exact_copy(r) else { return .None }
+    exact.first_match(hay)
+}
+
+/// Returns a match only when it starts at byte zero of `hay`.
+pub fn Regex.prefix_match(r: Regex, hay: str) -> Option<Match> {
+    if r.mode is .Prefix {
+        return r.first_match(hay)
+    }
+    let hit = r.first_match_at(hay, 0)
+    match move hit {
+        .Some(m) => {
+            if m.span().lo == 0 {
+                .Some(move m)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Advances past one UTF-8 scalar after an empty match.
+priv fn advance_after_empty(hay: str, pos: u64) -> u64 {
+    if pos >= hay.len() {
+        hay.len() + 1
+    } else {
+        pos + std.text.decode_char(hay, pos).len
+    }
+}
+
+/// Returns every non-overlapping match. Empty matches adjacent to the end of the preceding
+/// non-empty match are suppressed, and empty matches advance by one UTF-8 scalar so iteration
+/// always terminates.
+pub fn Regex.find_all(r: Regex, hay: str) -> Vec<Match> {
+    match r.backend {
+        .Linear { matcher } => {
+            let all = matcher.captures_all(hay)
+            let out = Vec.with_capacity<Match>(all.len())
+            for caps in all {
+                let groups = convert_linear_groups(caps)
+                out.push(make_match_for(r, move normalize_groups_for(r, move groups)))
+            }
+            out
+        },
+        .Pcre { matcher } => {
+            let out = Vec.new<Match>()
+            let sc = matcher.scratch()
+            let pos: u64 = 0
+            let last_end: Option<u64> = .None
+            while pos <= hay.len() {
+                let hit = matcher.captures_at_scratch(hay, pos, mut sc)
+                match move hit {
+                    .Some(caps) => {
+                        let converted = convert_pcre_groups(caps)
+                        let groups = normalize_groups_for(r, move converted)
+                        let m = make_match_for(r, move groups)
+                        let sp = m.span()
+                        let empty = sp.lo == sp.hi
+                        if empty && last_end == .Some(sp.lo) {
+                            pos = advance_after_empty(hay, sp.lo)
+                        } else {
+                            if !empty { last_end = .Some(sp.hi) }
+                            pos = if empty { advance_after_empty(hay, sp.lo) } else { sp.hi }
+                            out.push(move m)
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Reusable backend-specific search scratch.
+priv enum ScratchBackend {
+    Linear { scratch: regex.Scratch, spans: buf<regex.Span> },
+    Pcre { scratch: regex.PcreScratch },
+    Empty,
+}
+
+/// Reusable search state for allocation-minimal repeated searches.
+pub struct Scratch {
+    priv inner: ScratchBackend,
+}
+
+/// Creates reusable scratch sized for this regex's backend.
+pub fn Regex.scratch(r: Regex) -> Scratch {
+    match r.backend {
+        .Linear { matcher } => Scratch {
+            inner: .Linear { scratch: matcher.scratch(), spans: std.buf.new<regex.Span>() },
+        },
+        .Pcre { matcher } => Scratch { inner: .Pcre { scratch: matcher.scratch() } },
+    }
+}
+
+/// Whether the most recent PCRE search using this scratch exhausted its work budget.
+pub fn Scratch.budget_exceeded(s: Scratch) -> bool {
+    match s.inner {
+        .Linear { .. } => false,
+        .Pcre { scratch } => scratch.budget_exceeded(),
+        .Empty => false,
+    }
+}
+
+/// Converts an engine span and appends it to `out`.
+priv fn push_converted_span(mut out: Vec<Span>, sp: regex.Span) {
+    out.push(convert_span(sp))
+}
+
+/// Advances after an empty match in a byte haystack.
+priv fn advance_after_empty_bytes(bytes: [u8], pos: u64, unicode: bool) -> u64 {
+    if pos >= bytes.len() { return bytes.len() + 1 }
+    if !unicode { return pos + 1 }
+    try {
+        pos + std.bytes.utf8_step(bytes, pos)?
+    } catch {
+        std.Malformed { .. } => pos + 1,
+    }
+}
+
+/// Returns capture spans from either backend at or after byte `from` in raw bytes.
+priv fn captures_at_bytes_backend(r: Regex, bytes: [u8], from: u64) -> Option<Match> {
+    match r.backend {
+        .Linear { matcher } => {
+            if r.names.len() == 1 {
+                let .Some(sp) = matcher.find_bytes_at(bytes, from) else { return .None }
+                let groups = Vec.with_capacity<Option<Span>>(1)
+                groups.push(.Some(convert_span(sp)))
+                return .Some(make_match_for(r, move groups))
+            }
+            let all = regex.pike_captures_all_bytes(matcher, bytes)
+            for i in 0..all.len() {
+                let caps = all.get(i)
+                let .Some(full) = caps.get(0) else { continue }
+                if full.lo >= from {
+                    let converted = convert_linear_groups(caps)
+                    let groups = normalize_groups_for(r, move converted)
+                    return .Some(make_match_for(r, move groups))
+                }
+            }
+            .None
+        },
+        .Pcre { matcher } => {
+            match matcher.captures_at(bytes, from) {
+                .Some(caps) => {
+                    let converted = convert_pcre_groups(caps)
+                    let groups = normalize_groups_for(r, move converted)
+                    .Some(make_match_for(r, move groups))
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Returns the first match in raw bytes.
+pub fn Regex.first_match_bytes(r: Regex, bytes: [u8]) -> Option<Match> {
+    captures_at_bytes_backend(r, bytes, 0)
+}
+
+/// Returns the first match in raw bytes at or after `from`.
+pub fn Regex.first_match_bytes_at(r: Regex, bytes: [u8], from: u64) -> Option<Match> {
+    captures_at_bytes_backend(r, bytes, from)
+}
+
+/// Returns a match in raw bytes only when it covers the complete input.
+pub fn Regex.whole_match_bytes(r: Regex, bytes: [u8]) -> Option<Match> {
+    if r.mode is .Whole {
+        return r.first_match_bytes(bytes)
+    }
+    let first = r.first_match_bytes_at(bytes, 0)
+    match move first {
+        .Some(m) => {
+            let sp = m.span()
+            if sp.lo == 0 && sp.hi == bytes.len() { return .Some(move m) }
+        },
+        .None => return .None,
+    }
+    match r.backend {
+        .Linear { matcher } => {
+            if !regex.matches_bytes(matcher, bytes) { return .None }
+            if r.names.len() == 1 { return .Some(uncaptured_whole_match(r, bytes.len())) }
+        },
+        .Pcre { .. } => (),
+    }
+    let .Some(exact) = compile_exact_copy(r) else { return .None }
+    exact.first_match_bytes(bytes)
+}
+
+/// Returns a match in raw bytes only when it starts at byte zero.
+pub fn Regex.prefix_match_bytes(r: Regex, bytes: [u8]) -> Option<Match> {
+    if r.mode is .Prefix {
+        return r.first_match_bytes(bytes)
+    }
+    match r.first_match_bytes_at(bytes, 0) {
+        .Some(m) => if m.span().lo == 0 { .Some(move m) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Returns every non-overlapping match in raw bytes.
+pub fn Regex.find_all_bytes(r: Regex, bytes: [u8]) -> Vec<Match> {
+    match r.backend {
+        .Linear { matcher } => {
+            let all = regex.pike_captures_all_bytes(matcher, bytes)
+            let out = Vec.with_capacity<Match>(all.len())
+            for i in 0..all.len() {
+                let converted = convert_linear_groups(all.get(i))
+                let groups = normalize_groups_for(r, move converted)
+                out.push(make_match_for(r, move groups))
+            }
+            out
+        },
+        .Pcre { matcher } => {
+            let out = Vec.new<Match>()
+            let sc = matcher.scratch()
+            let pos: u64 = 0
+            let last_end: Option<u64> = .None
+            while pos <= bytes.len() {
+                let hit = matcher.captures_at_scratch(bytes, pos, mut sc)
+                match move hit {
+                    .Some(caps) => {
+                        let converted = convert_pcre_groups(caps)
+                        let groups = normalize_groups_for(r, move converted)
+                        let m = make_match_for(r, move groups)
+                        let sp = m.span()
+                        let empty = sp.lo == sp.hi
+                        if empty && last_end == .Some(sp.lo) {
+                            pos = advance_after_empty_bytes(bytes, sp.lo, r.options.unicode)
+                        } else {
+                            if !empty { last_end = .Some(sp.hi) }
+                            pos = if empty { advance_after_empty_bytes(bytes, sp.lo, r.options.unicode) } else { sp.hi }
+                            out.push(move m)
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Returns the first match span in `hay`.
+pub fn Regex.find_span(r: Regex, hay: str) -> Option<Span> {
+    r.find_span_at(hay, 0)
+}
+
+/// Returns the first match span in `hay` at or after `from`.
+pub fn Regex.find_span_at(r: Regex, hay: str, from: u64) -> Option<Span> {
+    r.find_span_bytes_at(hay, from)
+}
+
+/// Returns the first match span in raw bytes.
+pub fn Regex.find_span_bytes(r: Regex, bytes: [u8]) -> Option<Span> {
+    r.find_span_bytes_at(bytes, 0)
+}
+
+/// Returns the first match span in raw bytes at or after `from`.
+pub fn Regex.find_span_bytes_at(r: Regex, bytes: [u8], from: u64) -> Option<Span> {
+    match backend_find_bytes(r.backend, bytes, from) {
+        .Some(sp) => .Some(convert_span(sp)),
+        .None => .None,
+    }
+}
+
+/// Returns every non-overlapping match span in `hay`.
+pub fn Regex.find_all_spans(r: Regex, hay: str) -> Vec<Span> {
+    r.find_all_spans_bytes(hay)
+}
+
+/// Returns every non-overlapping match span in raw bytes.
+pub fn Regex.find_all_spans_bytes(r: Regex, bytes: [u8]) -> Vec<Span> {
+    let out = Vec.new<Span>()
+    let scratch = r.scratch()
+    r.find_all_spans_bytes_into(bytes, mut scratch, mut out)
+    out
+}
+
+/// Whether the pattern matches anywhere in `hay`, reusing scratch when the backend kind matches.
+pub fn Regex.is_match_scratch(r: Regex, hay: str, mut scratch: Scratch) -> bool {
+    r.is_match_bytes_scratch(hay, mut scratch)
+}
+
+/// Whether the pattern matches anywhere in raw bytes, reusing scratch when the backend kind matches.
+pub fn Regex.is_match_bytes_scratch(r: Regex, bytes: [u8], mut scratch: Scratch) -> bool {
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            let hit = match r.backend {
+                .Linear { matcher } => matcher.is_match_bytes_at_scratch(bytes, 0, mut sc),
+                .Pcre { matcher } => matcher.is_match(bytes),
+            }
+            scratch.inner = .Linear { scratch: sc, spans }
+            hit
+        },
+        .Pcre { scratch: sc } => {
+            let hit = match r.backend {
+                .Linear { matcher } => regex.is_match_bytes(matcher, bytes),
+                .Pcre { matcher } => {
+                    let _span = matcher.find_at_scratch(bytes, 0, mut sc)
+                    _span is .Some(_)
+                },
+            }
+            scratch.inner = .Pcre { scratch: sc }
+            hit
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            r.is_match_bytes(bytes)
+        },
+    }
+}
+
+/// Returns the first match span in `hay`, reusing scratch when possible.
+pub fn Regex.find_span_at_scratch(r: Regex, hay: str, from: u64, mut scratch: Scratch) -> Option<Span> {
+    r.find_span_bytes_at_scratch(hay, from, mut scratch)
+}
+
+/// Returns the first match span in raw bytes, reusing scratch when possible.
+pub fn Regex.find_span_bytes_at_scratch(r: Regex, bytes: [u8], from: u64, mut scratch: Scratch) -> Option<Span> {
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            let hit = match r.backend {
+                .Linear { matcher } => matcher.find_bytes_at_scratch(bytes, from, mut sc),
+                .Pcre { matcher } => matcher.find_at(bytes, from),
+            }
+            scratch.inner = .Linear { scratch: sc, spans }
+            convert_opt_span(hit)
+        },
+        .Pcre { scratch: sc } => {
+            let hit = match r.backend {
+                .Linear { matcher } => matcher.find_bytes_at(bytes, from),
+                .Pcre { matcher } => matcher.find_at_scratch(bytes, from, mut sc),
+            }
+            scratch.inner = .Pcre { scratch: sc }
+            convert_opt_span(hit)
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            r.find_span_bytes_at(bytes, from)
+        },
+    }
+}
+
+/// Appends every match span in `hay` to `out`, reusing scratch and output storage.
+pub fn Regex.find_all_spans_into(r: Regex, hay: str, mut scratch: Scratch, mut out: Vec<Span>) {
+    r.find_all_spans_bytes_into(hay, mut scratch, mut out)
+}
+
+/// Appends every match span in raw bytes to `out`, reusing scratch and output storage.
+pub fn Regex.find_all_spans_bytes_into(r: Regex, bytes: [u8], mut scratch: Scratch, mut out: Vec<Span>) {
+    out.clear()
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            match r.backend {
+                .Linear { matcher } => {
+                    spans.clear()
+                    matcher.find_all_bytes_into_scratch(bytes, mut sc, mut spans)
+                    for i in 0..spans.len() {
+                        push_converted_span(mut out, spans.get(i))
+                    }
+                },
+                .Pcre { matcher } => {
+                    let pos: u64 = 0
+                    let last_end: Option<u64> = .None
+                    while pos <= bytes.len() {
+                        match matcher.find_at(bytes, pos) {
+                            .Some(sp) => {
+                                let empty = sp.lo == sp.hi
+                                if empty && last_end == .Some(sp.lo) {
+                                    pos = advance_after_empty_bytes(bytes, sp.lo, r.options.unicode)
+                                } else {
+                                    push_converted_span(mut out, sp)
+                                    if !empty { last_end = .Some(sp.hi) }
+                                    pos = if empty { advance_after_empty_bytes(bytes, sp.lo, r.options.unicode) } else { sp.hi }
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+            }
+            scratch.inner = .Linear { scratch: sc, spans }
+        },
+        .Pcre { scratch: sc } => {
+            match r.backend {
+                .Linear { matcher } => {
+                    let all = regex.find_all_bytes(matcher, bytes)
+                    for i in 0..all.len() { push_converted_span(mut out, all.get(i)) }
+                },
+                .Pcre { matcher } => {
+                    let pos: u64 = 0
+                    let last_end: Option<u64> = .None
+                    while pos <= bytes.len() {
+                        match matcher.find_at_scratch(bytes, pos, mut sc) {
+                            .Some(sp) => {
+                                let empty = sp.lo == sp.hi
+                                if empty && last_end == .Some(sp.lo) {
+                                    pos = advance_after_empty_bytes(bytes, sp.lo, r.options.unicode)
+                                } else {
+                                    push_converted_span(mut out, sp)
+                                    if !empty { last_end = .Some(sp.hi) }
+                                    pos = if empty { advance_after_empty_bytes(bytes, sp.lo, r.options.unicode) } else { sp.hi }
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+            }
+            scratch.inner = .Pcre { scratch: sc }
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            match r.backend {
+                .Linear { matcher } => {
+                    let all = regex.find_all_bytes(matcher, bytes)
+                    for i in 0..all.len() { push_converted_span(mut out, all.get(i)) }
+                },
+                .Pcre { matcher } => {
+                    let pos: u64 = 0
+                    while pos <= bytes.len() {
+                        match matcher.find_at(bytes, pos) {
+                            .Some(sp) => {
+                                push_converted_span(mut out, sp)
+                                if sp.lo == sp.hi {
+                                    pos = advance_after_empty_bytes(bytes, sp.lo, r.options.unicode)
+                                } else {
+                                    pos = sp.hi
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Returns the first match in `hay`, reusing PCRE capture scratch when possible.
+pub fn Regex.first_match_at_scratch(r: Regex, hay: str, from: u64, mut scratch: Scratch) -> Option<Match> {
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            let hit = captures_at_backend(r, hay, from)
+            scratch.inner = .Linear { scratch: sc, spans }
+            hit
+        },
+        .Pcre { scratch: sc } => {
+            let hit = match r.backend {
+                .Linear { .. } => captures_at_backend(r, hay, from),
+                .Pcre { matcher } => match matcher.captures_at_scratch(hay, from, mut sc) {
+                    .Some(caps) => {
+                        let converted = convert_pcre_groups(caps)
+                        let groups = normalize_groups_for(r, move converted)
+                        .Some(make_match_for(r, move groups))
+                    },
+                    .None => .None,
+                },
+            }
+            scratch.inner = .Pcre { scratch: sc }
+            hit
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            captures_at_backend(r, hay, from)
+        },
+    }
+}
+
+/// Returns the first match in raw bytes, reusing PCRE capture scratch when possible.
+pub fn Regex.first_match_bytes_at_scratch(r: Regex, bytes: [u8], from: u64, mut scratch: Scratch) -> Option<Match> {
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            let hit = captures_at_bytes_backend(r, bytes, from)
+            scratch.inner = .Linear { scratch: sc, spans }
+            hit
+        },
+        .Pcre { scratch: sc } => {
+            let hit = match r.backend {
+                .Linear { .. } => captures_at_bytes_backend(r, bytes, from),
+                .Pcre { matcher } => match matcher.captures_at_scratch(bytes, from, mut sc) {
+                    .Some(caps) => {
+                        let converted = convert_pcre_groups(caps)
+                        let groups = normalize_groups_for(r, move converted)
+                        .Some(make_match_for(r, move groups))
+                    },
+                    .None => .None,
+                },
+            }
+            scratch.inner = .Pcre { scratch: sc }
+            hit
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            captures_at_bytes_backend(r, bytes, from)
+        },
+    }
+}
+
+/// Returns every non-overlapping match in `hay`, reusing PCRE scratch across the loop.
+pub fn Regex.find_all_scratch(r: Regex, hay: str, mut scratch: Scratch) -> Vec<Match> {
+    match scratch.inner {
+        .Pcre { .. } => {
+            if r.backend is .Pcre { .. } {
+                let out = Vec.new<Match>()
+                let pos: u64 = 0
+                let last_end: Option<u64> = .None
+                while pos <= hay.len() {
+                    let hit = r.first_match_at_scratch(hay, pos, mut scratch)
+                    match move hit {
+                        .Some(m) => {
+                            let sp = m.span()
+                            let empty = sp.lo == sp.hi
+                            if empty && last_end == .Some(sp.lo) {
+                                pos = advance_after_empty(hay, sp.lo)
+                            } else {
+                                if !empty { last_end = .Some(sp.hi) }
+                                pos = if empty { advance_after_empty(hay, sp.lo) } else { sp.hi }
+                                out.push(move m)
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+                return out
+            }
+        },
+        _ => (),
+    }
+    r.find_all(hay)
+}
+
+/// Maps the PCRE budget failure into this package's error type.
+priv fn map_limit(move _err: regex.MatchLimitExceeded) -> BuildError {
+    .MatchLimitExceeded
+}
+
+/// Whether `hay` matches, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_is_match(r: Regex, hay: str) -> bool fails { BuildError } {
+    r.try_is_match_bytes(hay)?
+}
+
+/// Whether raw bytes match, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_is_match_bytes(r: Regex, bytes: [u8]) -> bool fails { BuildError } {
+    match r.backend {
+        .Linear { matcher } => regex.is_match_bytes(matcher, bytes),
+        .Pcre { matcher } => try {
+            matcher.try_is_match(bytes)?
+        } catch {
+            e => fail map_limit(move e),
+        },
+    }
+}
+
+/// Returns the first span in `hay`, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_find_span(r: Regex, hay: str) -> Option<Span> fails { BuildError } {
+    r.try_find_span_at(hay, 0)?
+}
+
+/// Returns the first span in `hay` at or after `from`, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_find_span_at(r: Regex, hay: str, from: u64) -> Option<Span> fails { BuildError } {
+    match r.backend {
+        .Linear { .. } => r.find_span_at(hay, from),
+        .Pcre { matcher } => {
+            let hit = try {
+                matcher.try_find_at(hay, from)?
+            } catch {
+                e => fail map_limit(move e),
+            }
+            convert_opt_span(hit)
+        },
+    }
+}
+
+/// Returns the first byte span at or after `from`, reusing scratch and reporting budget exhaustion.
+pub fn Regex.try_find_span_bytes_at_scratch(r: Regex, bytes: [u8], from: u64, mut scratch: Scratch) -> Option<Span> fails { BuildError } {
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            let hit = match r.backend {
+                .Linear { .. } => r.find_span_bytes_at(bytes, from),
+                .Pcre { matcher } => {
+                    let raw = try {
+                        matcher.try_find_at(bytes, from)?
+                    } catch {
+                        e => {
+                            scratch.inner = .Linear { scratch: sc, spans }
+                            fail map_limit(move e)
+                        },
+                    }
+                    convert_opt_span(raw)
+                },
+            }
+            scratch.inner = .Linear { scratch: sc, spans }
+            hit
+        },
+        .Pcre { scratch: sc } => {
+            let hit = match r.backend {
+                .Linear { .. } => r.find_span_bytes_at(bytes, from),
+                .Pcre { matcher } => {
+                    let raw = try {
+                        matcher.try_find_at_scratch(bytes, from, mut sc)?
+                    } catch {
+                        e => {
+                            scratch.inner = .Pcre { scratch: sc }
+                            fail map_limit(move e)
+                        },
+                    }
+                    convert_opt_span(raw)
+                },
+            }
+            scratch.inner = .Pcre { scratch: sc }
+            hit
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            r.find_span_bytes_at(bytes, from)
+        },
+    }
+}
+
+/// Returns the first match in `hay`, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_first_match(r: Regex, hay: str) -> Option<Match> fails { BuildError } {
+    r.try_first_match_at(hay, 0)?
+}
+
+/// Returns the first match in `hay` at or after `from`, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_first_match_at(r: Regex, hay: str, from: u64) -> Option<Match> fails { BuildError } {
+    match r.backend {
+        .Linear { .. } => r.first_match_at(hay, from),
+        .Pcre { matcher } => {
+            let caps = try {
+                matcher.try_captures_at(hay, from)?
+            } catch {
+                e => fail map_limit(move e),
+            }
+            match move caps {
+                .Some(values) => {
+                    let converted = convert_pcre_groups(values)
+                    let groups = normalize_groups_for(r, move converted)
+                    .Some(make_match_for(r, move groups))
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Returns the first match in `hay`, reusing scratch and explicitly reporting budget exhaustion.
+pub fn Regex.try_first_match_at_scratch(r: Regex, hay: str, from: u64, mut scratch: Scratch) -> Option<Match> fails { BuildError } {
+    let inner = std.mem.replace<ScratchBackend>(mut scratch.inner, .Empty)
+    match move inner {
+        .Linear { scratch: sc, spans } => {
+            let hit = match r.backend {
+                .Linear { .. } => r.first_match_at(hay, from),
+                .Pcre { matcher } => {
+                    let caps = try {
+                        matcher.try_captures_at(hay, from)?
+                    } catch {
+                        e => {
+                            scratch.inner = .Linear { scratch: sc, spans }
+                            fail map_limit(move e)
+                        },
+                    }
+                    match move caps {
+                        .Some(values) => {
+                            let converted = convert_pcre_groups(values)
+                            let groups = normalize_groups_for(r, move converted)
+                            .Some(make_match_for(r, move groups))
+                        },
+                        .None => .None,
+                    }
+                },
+            }
+            scratch.inner = .Linear { scratch: sc, spans }
+            hit
+        },
+        .Pcre { scratch: sc } => {
+            let hit = match r.backend {
+                .Linear { .. } => r.first_match_at(hay, from),
+                .Pcre { matcher } => {
+                    let caps = try {
+                        matcher.try_captures_at_scratch(hay, from, mut sc)?
+                    } catch {
+                        e => {
+                            scratch.inner = .Pcre { scratch: sc }
+                            fail map_limit(move e)
+                        },
+                    }
+                    match move caps {
+                        .Some(values) => {
+                            let converted = convert_pcre_groups(values)
+                            let groups = normalize_groups_for(r, move converted)
+                            .Some(make_match_for(r, move groups))
+                        },
+                        .None => .None,
+                    }
+                },
+            }
+            scratch.inner = .Pcre { scratch: sc }
+            hit
+        },
+        .Empty => {
+            scratch.inner = .Empty
+            r.first_match_at(hay, from)
+        },
+    }
+}
+
+/// Returns the exact whole match, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_whole_match(r: Regex, hay: str) -> Option<Match> fails { BuildError } {
+    if r.mode is .Whole {
+        return r.try_first_match(hay)?
+    }
+    let first = r.try_first_match_at(hay, 0)?
+    match move first {
+        .Some(m) => {
+            let sp = m.span()
+            if sp.lo == 0 && sp.hi == hay.len() { return .Some(move m) }
+        },
+        .None => return .None,
+    }
+    match r.backend {
+        .Linear { matcher } => {
+            if !regex.matches_bytes(matcher, hay) { return .None }
+            if r.names.len() == 1 { return .Some(uncaptured_whole_match(r, hay.len())) }
+        },
+        .Pcre { .. } => (),
+    }
+    let .Some(exact) = compile_exact_copy(r) else { return .None }
+    exact.try_first_match(hay)?
+}
+
+/// Returns the prefix match, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_prefix_match(r: Regex, hay: str) -> Option<Match> fails { BuildError } {
+    if r.mode is .Prefix {
+        return r.try_first_match(hay)?
+    }
+    match r.try_first_match_at(hay, 0)? {
+        .Some(m) => if m.span().lo == 0 { .Some(move m) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Returns every non-overlapping match, explicitly reporting PCRE budget exhaustion.
+pub fn Regex.try_find_all(r: Regex, hay: str) -> Vec<Match> fails { BuildError } {
+    if r.backend is .Linear { .. } {
+        return r.find_all(hay)
+    }
+    let scratch = r.scratch()
+    let out = Vec.new<Match>()
+    let pos: u64 = 0
+    let last_end: Option<u64> = .None
+    while pos <= hay.len() {
+        let hit = r.try_first_match_at_scratch(hay, pos, mut scratch)?
+        match move hit {
+            .Some(m) => {
+                let sp = m.span()
+                let empty = sp.lo == sp.hi
+                if empty && last_end == .Some(sp.lo) {
+                    pos = advance_after_empty(hay, sp.lo)
+                } else {
+                    if !empty { last_end = .Some(sp.hi) }
+                    pos = if empty { advance_after_empty(hay, sp.lo) } else { sp.hi }
+                    out.push(move m)
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Whether `b` is an ASCII template identifier byte.
+priv fn template_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Whether `b` can start an ASCII template identifier.
+priv fn template_ident_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// Parses a non-empty decimal ASCII token.
+priv fn template_parse_index(key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// Whether `key` is an ASCII capture identifier.
+priv fn template_valid_name(key: str) -> bool {
+    if key.is_empty() || !template_ident_start_byte(key.byte(0)) { return false }
+    for i in 1..key.len() {
+        if !template_ident_byte(key.byte(i)) { return false }
+    }
+    true
+}
+
+/// Appends one numbered capture to a template output; missing or unmatched groups are empty.
+priv fn template_push_group(r: Regex, m: Match, hay: str, idx: u64, mut out: std.bytes.Bytes) {
+    let _ = r
+    if idx >= m.group_count() { return }
+    let .Some(sp) = m.group_span(idx) else { return }
+    if sp.hi <= hay.len() { out.push_bytes(hay[sp.lo..sp.hi]) }
+}
+
+/// Appends one numbered or named template key.
+priv fn template_push_key(r: Regex, m: Match, hay: str, key: str, mut out: std.bytes.Bytes) {
+    match template_parse_index(key) {
+        .Some(idx) => template_push_group(r, m, hay, idx, mut out),
+        .None => {
+            if !template_valid_name(key) { return }
+            let .Some(idx) = r.capture_index(key) else { return }
+            template_push_group(r, m, hay, idx, mut out)
+        },
+    }
+}
+
+/// Expands `template` against match `m` into `out`. Supported references are `$$`, `$0`, `$&`,
+/// `$1` through `$N`, `${1}`, `$name`, and `${name}`.
+pub fn Regex.expand_template_into(r: Regex, template: str, hay: str, m: Match, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < template.len() {
+        if template.byte(at) != '$' {
+            out.push_byte(template.byte(at))
+            at += 1
+            continue
+        }
+        if at + 1 >= template.len() {
+            out.push_byte('$')
+            break
+        }
+        let nb = template.byte(at + 1)
+        if nb == '$' {
+            out.push_byte('$')
+            at += 2
+        } else if nb == '&' {
+            template_push_group(r, m, hay, 0, mut out)
+            at += 2
+        } else if nb >= '0' && nb <= '9' {
+            let end = at + 1
+            while end < template.len() && template.byte(end) >= '0' && template.byte(end) <= '9' { end += 1 }
+            template_push_key(r, m, hay, template[at + 1..end], mut out)
+            at = end
+        } else if nb == '{' {
+            let end = at + 2
+            while end < template.len() && template.byte(end) != '}' { end += 1 }
+            if end < template.len() && end > at + 2 {
+                template_push_key(r, m, hay, template[at + 2..end], mut out)
+                at = end + 1
+            } else {
+                out.push_byte('$')
+                at += 1
+            }
+        } else if template_ident_start_byte(nb) {
+            let end = at + 2
+            while end < template.len() && template_ident_byte(template.byte(end)) { end += 1 }
+            template_push_key(r, m, hay, template[at + 1..end], mut out)
+            at = end
+        } else {
+            out.push_byte('$')
+            at += 1
+        }
+    }
+}
+
+/// Returns `template` expanded against match `m`.
+pub fn Regex.expand_template(r: Regex, template: str, hay: str, m: Match) -> str {
+    let out = std.bytes.Bytes.with_capacity(template.len() + m.span().hi - m.span().lo)
+    r.expand_template_into(template, hay, m, mut out)
+    out.to_str() ?? ""
+}
+
+/// Replaces the first match with an expanded capture template.
+pub fn Regex.replace_first_template(r: Regex, hay: str, template: str) -> str {
+    let .Some(m) = r.first_match(hay) else { return hay.clone() }
+    let sp = m.span()
+    let out = std.bytes.Bytes.with_capacity(hay.len() + template.len())
+    out.push_bytes(hay[0..sp.lo])
+    r.expand_template_into(template, hay, m, mut out)
+    out.push_bytes(hay[sp.hi..hay.len()])
+    out.to_str() ?? ""
+}
+
+/// Replaces every non-overlapping match with an expanded capture template.
+pub fn Regex.replace_all_template(r: Regex, hay: str, template: str) -> str {
+    let scratch = r.scratch()
+    let matches = r.find_all_scratch(hay, mut scratch)
+    let out = std.bytes.Bytes.with_capacity(hay.len() + template.len())
+    let cursor: u64 = 0
+    for m in matches {
+        let sp = m.span()
+        out.push_bytes(hay[cursor..sp.lo])
+        r.expand_template_into(template, hay, m, mut out)
+        cursor = sp.hi
+    }
+    out.push_bytes(hay[cursor..hay.len()])
+    out.to_str() ?? ""
+}
+
+/// Replaces the first match with `replacement`, or returns a copy of `hay` when there is no match.
+pub fn Regex.replace_first(r: Regex, hay: str, replacement: str) -> str {
+    let .Some(sp) = r.find_span(hay) else { return hay.clone() }
+    let out = std.bytes.Bytes.with_capacity(hay.len())
+    out.push_bytes(hay[0..sp.lo])
+    out.push_str(replacement)
+    out.push_bytes(hay[sp.hi..hay.len()])
+    out.to_str() ?? ""
+}
+
+/// Replaces every non-overlapping match with `replacement`.
+pub fn Regex.replace_all(r: Regex, hay: str, replacement: str) -> str {
+    let scratch = r.scratch()
+    let spans = Vec.new<Span>()
+    r.find_all_spans_into(hay, mut scratch, mut spans)
+    let out = std.bytes.Bytes.with_capacity(hay.len())
+    let cursor: u64 = 0
+    for sp in spans {
+        out.push_bytes(hay[cursor..sp.lo])
+        out.push_str(replacement)
+        cursor = sp.hi
+    }
+    out.push_bytes(hay[cursor..hay.len()])
+    out.to_str() ?? ""
+}
+
+/// Replaces every non-overlapping match with the string returned by `f`.
+/// The callback receives the normalized match and the original haystack.
+pub fn Regex.replace_all_with(r: Regex, hay: str, f: (Match, str) -> str) -> str {
+    let scratch = r.scratch()
+    let matches = r.find_all_scratch(hay, mut scratch)
+    let out = std.bytes.Bytes.with_capacity(hay.len())
+    let cursor: u64 = 0
+    for m in matches {
+        let sp = m.span()
+        out.push_bytes(hay[cursor..sp.lo])
+        out.push_str(f(m, hay))
+        cursor = sp.hi
+    }
+    out.push_bytes(hay[cursor..hay.len()])
+    out.to_str() ?? ""
+}
+
+/// Splits `hay` around every non-overlapping match.
+pub fn Regex.split(r: Regex, hay: str) -> Vec<str> {
+    let scratch = r.scratch()
+    let spans = Vec.new<Span>()
+    r.find_all_spans_into(hay, mut scratch, mut spans)
+    let out = Vec.with_capacity<str>(spans.len() + 1)
+    let cursor: u64 = 0
+    for sp in spans {
+        out.push(std.text.from_utf8_lossy(hay[cursor..sp.lo]))
+        cursor = sp.hi
+    }
+    out.push(std.text.from_utf8_lossy(hay[cursor..hay.len()]))
+    out
+}

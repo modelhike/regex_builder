@@ -1,0 +1,7 @@
+{
+  "allow": [
+    "large_copy_struct",
+    "silent_try_discard",
+    "manual_for_else"
+  ]
+}

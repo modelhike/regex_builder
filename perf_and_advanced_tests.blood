@@ -1,0 +1,485 @@
+namespace regex_builder
+
+/// Returns the compile error for `p`, or `EmptyChoice` as an unreachable sentinel.
+priv fn advanced_compile_error(p: Pat, options: Options) -> BuildError {
+    try {
+        let _ = p.compile_with(options)?
+        .EmptyChoice
+    } catch {
+        e => e,
+    }
+}
+
+test "atomic groups PCRE anchors reset and grapheme clusters render and run" {
+    let rendered = build { p =>
+        p.atomic { q => q.lit("a") }
+        p.start_of_match()
+        p.end_of_input_before_newline()
+        p.reset_match_start()
+        p.grapheme()
+    }
+    assert rendered.pattern() == "(?>a)\\G\\Z\\K\\X"
+    assert rendered.requires_pcre()
+
+    let atomic = raw("(?>a|ab)c").compile()?
+    assert atomic.is_pcre()
+    assert atomic.is_whole_match("ac")
+    assert !atomic.is_whole_match("abc")
+
+    let zrx = build { p =>
+        p.lit("abc")
+        p.end_of_input_before_newline()
+    }.compile()?
+    let zm = zrx.first_match("abc\n") ?? return assert false
+    assert zm.span() == Span { lo: 0, hi: 3 }
+
+    let krx = build { p =>
+        p.lit("foo")
+        p.reset_match_start()
+        p.lit("bar")
+    }.compile()?
+    let km = krx.first_match("xxfoobar") ?? return assert false
+    assert km.text("xxfoobar") == "bar"
+    assert km.span() == Span { lo: 5, hi: 8 }
+
+    let grapheme = build { p =>
+        p.grapheme()
+    }.compile_whole()?
+    assert grapheme.is_whole_match("e\u{301}")
+    assert grapheme.is_whole_match("x")
+
+    let grx = build { p =>
+        p.start_of_match()
+        p.lit("a")
+    }.compile()?
+    let gm = grx.first_match_at("aa", 1) ?? return assert false
+    assert gm.span() == Span { lo: 1, hi: 2 }
+    assert grx.first_match("ba") is .None
+}
+
+test "character class set operations compile on linear and reject PCRE combinations" {
+    let intersected = char_class { cc =>
+        cc.range('a', 'z')
+        cc.intersect { sub => sub.range('a', 'm') }
+    }
+    assert intersected.pattern() == "[a-z&&[a-m]]"
+    let int_rx = intersected.compile()?
+    assert int_rx.is_whole_match("m")
+    assert !int_rx.is_whole_match("z")
+
+    let consonants = char_class { cc =>
+        cc.range('a', 'z')
+        cc.intersect_negated { sub =>
+            sub.any_of("aeiou")
+        }
+    }
+    assert consonants.pattern() == "[a-z&&[^aeiou]]"
+    let rx = consonants.compile()?
+    assert !rx.is_pcre()
+    assert rx.is_whole_match("b")
+    assert !rx.is_whole_match("a")
+
+    let subtracted = char_class { cc =>
+        cc.range('a', 'z')
+        cc.subtract { sub => sub.any_of("aeiou") }
+    }
+    assert subtracted.pattern() == "[a-z--[aeiou]]"
+    let sub_rx = subtracted.compile()?
+    assert sub_rx.is_whole_match("z")
+    assert !sub_rx.is_whole_match("e")
+
+    let symmetric = char_class { cc =>
+        cc.range('a', 'd')
+        cc.symmetric_diff { sub => sub.range('c', 'f') }
+    }
+    assert symmetric.pattern() == "[a-d~~[c-f]]"
+    let sym_rx = symmetric.compile()?
+    assert sym_rx.is_whole_match("a")
+    assert sym_rx.is_whole_match("f")
+    assert !sym_rx.is_whole_match("c")
+
+    assert advanced_compile_error(consonants, Options { engine: .Pcre }) is .IncompatibleEngine { .. }
+    let with_lookahead = build { p =>
+        p.add(consonants)
+        p.lookahead { q => q.lit("x") }
+    }
+    assert advanced_compile_error(with_lookahead, Options {}) is .IncompatibleEngine { .. }
+    assert advanced_compile_error(raw("[a-z&&[^aeiou]]"), Options { engine: .Pcre }) is .IncompatibleEngine { .. }
+}
+
+test "empty Unicode properties record InvalidProperty" {
+    let bad = build { p =>
+        p.unicode_prop("")
+    }
+    assert p_validate_error(bad) is .InvalidProperty { name: "" }
+    let bad_not = build { p =>
+        p.not_unicode_prop("")
+    }
+    assert p_validate_error(bad_not) is .InvalidProperty { name: "" }
+    let bad_class = char_class { cc =>
+        cc.unicode_prop("")
+    }
+    assert p_validate_error(bad_class) is .InvalidProperty { name: "" }
+}
+
+/// Returns the validation error carried by `p`, or `EmptyChoice` as an unreachable sentinel.
+priv fn p_validate_error(p: Pat) -> BuildError {
+    try {
+        p.validate()?
+        .EmptyChoice
+    } catch {
+        e => e,
+    }
+}
+
+test "ucp word crlf and POSIX dialect options are forwarded" {
+    let alpha_ascii = raw("[[:alpha:]]").compile()?
+    assert !alpha_ascii.is_whole_match("é")
+    let alpha_ucp = raw("[[:alpha:]]").compile_with(Options { ucp: true })?
+    assert alpha_ucp.is_whole_match("é")
+
+    let word_rx = lit("abc").compile_with(Options { word: true })?
+    assert word_rx.is_match("abc")
+    assert word_rx.is_match("abc!")
+    assert !word_rx.is_match("xabc")
+    assert !word_rx.is_match("abcx")
+
+    let first_rx = raw("^a|^ab|zz").compile()?
+    assert first_rx.find_span("ab") == .Some(Span { lo: 0, hi: 1 })
+    let longest_rx = raw("^a|^ab|zz").compile_with(Options { longest: true })?
+    assert longest_rx.find_span("ab") == .Some(Span { lo: 0, hi: 2 })
+
+    let crlf_rx = raw("foo.").compile_with(Options { engine: .Pcre, crlf: true })?
+    assert !crlf_rx.is_match("foo\r\nbar")
+    let lf_rx = raw("foo.").compile_with(Options { engine: .Pcre })?
+    assert lf_rx.is_match("foo\r\nbar")
+
+    let ere = raw("[a-c]+").compile_with(Options { dialect: .PosixEre })?
+    assert ere.is_whole_match("abc")
+    assert !ere.is_whole_match("abd")
+
+    let bre = raw("[a-c][a-c]*").compile_with(Options { dialect: .PosixBre })?
+    assert bre.is_whole_match("abc")
+    assert !bre.is_whole_match("abd")
+
+    let ere_cap = raw("([a-c]+)").compile_whole_with(Options { dialect: .PosixEre })?
+    let cap_m = ere_cap.first_match("abc") ?? return assert false
+    assert cap_m.group(1, "abc") == .Some("abc")
+    assert ere_cap.whole_match("abc") is .Some(_)
+    assert ere_cap.whole_match("abcx") is .None
+
+    let bre_prefix = raw("[a-c][a-c]*").compile_prefix_with(Options { dialect: .PosixBre })?
+    assert bre_prefix.prefix_match("abcx") is .Some(_)
+    assert bre_prefix.prefix_match("xabc") is .None
+
+    let ere_alt = raw("a|ab").compile_with(Options { dialect: .PosixEre })?
+    let ere_exact = ere_alt.whole_match("ab") ?? return assert false
+    assert ere_exact.span() == Span { lo: 0, hi: 2 }
+    assert ere_alt.whole_match("abc") is .None
+    assert advanced_compile_error(raw("[a-c]+"), Options { dialect: .PosixEre, engine: .Pcre }) is .IncompatibleEngine { .. }
+}
+
+test "byte slice matching spans captures and iteration support UTF8 and raw bytes" {
+    let pat = build { p =>
+        p.capture_named("word") { q =>
+            q.one_or_more { r => r.word() }
+        }
+    }
+    let rx = pat.compile()?
+    let m = rx.first_match_bytes(b"--abc--") ?? return assert false
+    assert m.span() == Span { lo: 2, hi: 5 }
+    assert rx.capture_index("word") == .Some(1)
+    assert rx.named(m, "word", "--abc--") == .Some("abc")
+    let wb = m.bytes(b"--abc--")
+    assert wb.len() == 3 && wb[0] == 'a' && wb[2] == 'c'
+    let gb = m.group_bytes(1, b"--abc--") ?? return assert false
+    assert gb.len() == 3 && gb[1] == 'b'
+    let nb = rx.named_bytes(m, "word", b"--abc--") ?? return assert false
+    assert nb.len() == 3 && nb[0] == 'a'
+
+    let raw_rx = lit("ab").compile_with(Options { unicode: false })?
+    let raw_hit = raw_rx.first_match_bytes(b"\xffab\xfe") ?? return assert false
+    assert raw_hit.span() == Span { lo: 1, hi: 3 }
+    let raw_bytes = raw_hit.bytes(b"\xffab\xfe")
+    assert raw_bytes.len() == 2 && raw_bytes[0] == 'a' && raw_bytes[1] == 'b'
+    let spans = raw_rx.find_all_spans_bytes(b"\xffab\xfeab")
+    assert spans.len() == 2
+    assert spans[0] == Span { lo: 1, hi: 3 }
+    assert spans[1] == Span { lo: 4, hi: 6 }
+
+    let raw_capture = build { p =>
+        p.capture { q => q.lit("ab") }
+    }.compile_with(Options { unicode: false })?
+    let raw_cm = raw_capture.first_match_bytes(b"\xffab\xfe") ?? return assert false
+    let raw_cg = raw_cm.group_bytes(1, b"\xffab\xfe") ?? return assert false
+    assert raw_cg.len() == 2 && raw_cg[0] == 'a' && raw_cg[1] == 'b'
+    let raw_all = raw_capture.find_all_bytes(b"\xffab\xfeab")
+    assert raw_all.len() == 2
+    assert raw_all[0].span() == Span { lo: 1, hi: 3 }
+    assert raw_all[1].span() == Span { lo: 4, hi: 6 }
+}
+
+test "template expansion works uniformly on linear and PCRE matches" {
+    let pat = build { p =>
+        p.capture_named("word") { q =>
+            q.one_or_more { r => r.word() }
+        }
+        p.optional { q =>
+            q.capture { r => r.lit("!") }
+        }
+    }
+    let linear = pat.compile()?
+    assert !linear.is_pcre()
+    let lm = linear.first_match("abc") ?? return assert false
+    let template = r"[$0][$&][$1][${1}][$word][${word}][$2][$$]"
+    assert linear.expand_template(template, "abc", lm) == "[abc][abc][abc][abc][abc][abc][][$]"
+    assert linear.replace_first_template("++abc++", r"<$word>") == "++<abc>++"
+    assert linear.replace_all_template("abc def", r"<$1>") == "<abc> <def>"
+
+    let pcre_pat = build { p =>
+        p.capture_named("word") { q =>
+            q.one_or_more { r => r.word() }
+        }
+        p.optional { q =>
+            q.capture { r => r.lit("z") }
+        }
+        p.lookahead { q => q.lit("!") }
+    }
+    let pcre = pcre_pat.compile()?
+    assert pcre.is_pcre()
+    let pm = pcre.first_match("abc!") ?? return assert false
+    assert pcre.expand_template(r"$0:$1:$word:$2", "abc!", pm) == "abc:abc:abc:"
+    assert pcre.replace_first_template("abc!", r"<${word}>") == "<abc>!"
+    assert pcre.replace_all_template("abc! def!", r"<$word>") == "<abc>! <def>!"
+}
+
+test "fallible PCRE APIs report budget exhaustion and scratch exposes the budget flag" {
+    let catastrophic = raw("^(?:a+)+b").compile_with(Options { engine: .Pcre })?
+    let hay: str = ""
+    for _ in 0..30 {
+        hay.push_byte('a')
+    }
+    hay.push_byte('c')
+
+    let err: BuildError = try {
+        let _ = catastrophic.try_find_span(hay)?
+        .EmptyChoice
+    } catch {
+        e => e,
+    }
+    assert err is .MatchLimitExceeded
+
+    let scratch = catastrophic.scratch()
+    assert catastrophic.find_span_bytes_at_scratch(hay, 0, mut scratch) is .None
+    assert scratch.budget_exceeded()
+
+    let linear_scratch = lit("abc").compile()?.scratch()
+    let wrong_scratch_err: BuildError = try {
+        let _ = catastrophic.try_find_span_bytes_at_scratch(hay, 0, mut linear_scratch)?
+        .EmptyChoice
+    } catch {
+        e => e,
+    }
+    assert wrong_scratch_err is .MatchLimitExceeded
+
+    let pcre_scratch = catastrophic.scratch()
+    let linear_hit = lit("abc").compile()?.find_span_bytes_at_scratch(b"xxabc", 0, mut pcre_scratch)
+    assert linear_hit == .Some(Span { lo: 2, hi: 5 })
+}
+
+test "linear search fast paths are allocation free once scratch and output are warm" {
+    let rx = lit("abc").compile()?
+    assert !rx.is_pcre()
+    let hay: [u8] = b"xxabcxxabcxx"
+    let scratch = rx.scratch()
+    let spans = Vec.new<Span>()
+
+    assert rx.is_match_bytes(hay)
+    assert rx.is_whole_match_bytes(b"abc")
+    assert rx.is_prefix_match_bytes(b"abcxx")
+    assert rx.find_span_bytes_at_scratch(hay, 0, mut scratch) == .Some(Span { lo: 2, hi: 5 })
+    rx.find_all_spans_bytes_into(hay, mut scratch, mut spans)
+    assert spans.len() == 2
+
+    let before = std.perf.heap_allocs()
+    for _ in 0..50 {
+        if !rx.is_match("xxabcxxabcxx") { assert false }
+        if !rx.is_match_bytes(hay) { assert false }
+        if !rx.is_whole_match("abc") { assert false }
+        if !rx.is_whole_match_bytes(b"abc") { assert false }
+        if !rx.is_prefix_match("abcxx") { assert false }
+        if !rx.is_prefix_match_bytes(b"abcxx") { assert false }
+        if rx.find_span_bytes_at_scratch(hay, 0, mut scratch) is .None { assert false }
+        rx.find_all_spans_bytes_into(hay, mut scratch, mut spans)
+    }
+    assert std.perf.heap_allocs() - before == 0
+
+    let unanchored = choice_of_literals(["a", "ab"]).compile()?
+    assert unanchored.whole_match("zz") is .None
+    let whole_before = std.perf.heap_allocs()
+    for _ in 0..50 {
+        if unanchored.whole_match("zz") is .Some(_) { assert false }
+    }
+    assert std.perf.heap_allocs() - whole_before == 0
+}
+
+test "README quick-start snippets compile and pass" {
+    let word = build { p =>
+        p.capture_named("word") { q =>
+            q.one_or_more { r => r.word() }
+        }
+    }
+    let rx = word.compile()?
+    let m = rx.first_match("hello world") ?? return assert false
+    assert m.text("hello world") == "hello"
+    assert m.named("word", "hello world") == .Some("hello")
+    assert rx.replace_all("hello world", r"<$0>") == "<$0> <$0>"
+    assert rx.replace_all_template("hello world", r"<$word>") == "<hello> <world>"
+
+    let scratch = rx.scratch()
+    let spans = Vec.new<Span>()
+    rx.find_all_spans_into("one two", mut scratch, mut spans)
+    assert spans.len() == 2
+    assert spans[0] == Span { lo: 0, hi: 3 }
+    assert spans[1] == Span { lo: 4, hi: 7 }
+}
+
+test "docs guides and performance snippets compile and pass" {
+    // docs/guides.md §1: Composing Reusable Fragments
+    let variable = build { p =>
+        p.char_class { cc =>
+            cc.any_of("_")
+            cc.range('A', 'Z')
+            cc.range('a', 'z')
+        }
+        p.zero_or_more { q =>
+            q.char_class { cc =>
+                cc.any_of("_-")
+                cc.range('A', 'Z')
+                cc.range('a', 'z')
+                cc.range('0', '9')
+            }
+        }
+    }
+    let tag = build { p =>
+        p.whitespaces()
+        p.lit("#")
+        p.capture_named("name") { q => q.add(variable) }
+        p.optional { q =>
+            q.whitespaces()
+            q.lit("(")
+            q.whitespaces()
+            q.capture_named("args") { r =>
+                r.one_or_more_reluctant { s => s.any() }
+            }
+            q.whitespaces()
+            q.lit(")")
+        }
+    }.compile_whole()?
+    let tm = tag.whole_match(" #audit(strict)") ?? return assert false
+    assert tm.named("name", " #audit(strict)") == .Some("audit")
+    assert tm.named("args", " #audit(strict)") == .Some("strict")
+
+    // docs/guides.md §2: Matching Until a Delimiter
+    let until_comment = build { p =>
+        p.capture_named("body") { q =>
+            q.one_or_more { r =>
+                r.neg_lookahead_lit("//")
+                r.any()
+            }
+        }
+    }.compile_prefix()?
+    let line = "alpha = 42 // trailing comment"
+    let um = until_comment.prefix_match(line) ?? return assert false
+    assert um.named("body", line) == .Some("alpha = 42 ")
+
+    // docs/guides.md §3: Prefix Tokenization
+    let word_run = build { p =>
+        p.one_or_more { q =>
+            q.negated_char_class { cc =>
+                cc.any_of("()[]\"'")
+                cc.whitespace()
+            }
+        }
+    }.compile_prefix()?
+    let wm = word_run.prefix_match("hello(world)") ?? return assert false
+    assert wm.text("hello(world)") == "hello"
+
+    // docs/guides.md §4: Character-Class Set Operations
+    let consonant = char_class { cc =>
+        cc.range('a', 'z')
+        cc.intersect_negated { sub => sub.any_of("aeiou") }
+    }.compile_whole()?
+    assert consonant.is_whole_match("b")
+    assert !consonant.is_whole_match("e")
+
+    let letter_no_vowel = char_class { cc =>
+        cc.range('A', 'Z')
+        cc.range('a', 'z')
+        cc.subtract { sub => sub.any_of("AEIOUaeiou") }
+    }.compile_whole()?
+    assert letter_no_vowel.is_whole_match("Z")
+    assert !letter_no_vowel.is_whole_match("A")
+
+    let sym = char_class { cc =>
+        cc.range('a', 'd')
+        cc.symmetric_diff { sub => sub.range('c', 'f') }
+    }.compile_whole()?
+    assert sym.is_whole_match("a")
+    assert sym.is_whole_match("f")
+    assert !sym.is_whole_match("c")
+
+    // docs/guides.md §5: Literal vs. Template vs. Dynamic Replacement
+    let kv = build { p =>
+        p.capture_named("key") { q => q.one_or_more { r => r.word() } }
+        p.lit("=")
+        p.capture_named("val") { q => q.one_or_more { r => r.digit() } }
+    }.compile()?
+    assert kv.replace_all("a=1 b=2", r"$key") == r"$key $key"
+    assert kv.replace_all_template("a=1 b=2", r"${key}:$val") == "a:1 b:2"
+    let dynamic = kv.replace_all_with("a=1 b=2") { m, hay =>
+        let k = m.named("key", hay) ?? ""
+        "[$k]"
+    }
+    assert dynamic == "[a] [b]"
+
+    // docs/guides.md §6: Searching Raw Bytes
+    let marker = build { p =>
+        p.capture { q => q.lit("HDR") }
+    }.compile_with(Options { unicode: false })?
+    let buf: [u8] = b"\xff\x00HDR\xfeHDR"
+    let bspans = marker.find_all_spans_bytes(buf)
+    assert bspans.len() == 2
+    assert bspans[0] == Span { lo: 2, hi: 5 }
+    assert bspans[1] == Span { lo: 6, hi: 9 }
+    let bm = marker.first_match_bytes(buf) ?? return assert false
+    let slice = bm.group_bytes(1, buf) ?? return assert false
+    assert slice.len() == 3 && slice[0] == 'H' && slice[2] == 'R'
+
+    // docs/performance.md §2 & §4: Scratch loop + pre-resolved capture index
+    let p_rx = build { p =>
+        p.capture_named("name") { q => q.one_or_more { r => r.word() } }
+    }.compile()?
+    let p_scratch = p_rx.scratch()
+    let p_spans = Vec.new<Span>()
+    let lines = ["one two", "three"]
+    let count: u64 = 0
+    for l in lines {
+        p_rx.find_all_spans_into(l, mut p_scratch, mut p_spans)
+        for sp in p_spans {
+            let token = l[sp.lo..sp.hi]
+            if token.len() > 0 { count += 1 }
+        }
+    }
+    assert count == 3
+
+    let name_idx = p_rx.capture_index("name") ?? 0
+    assert name_idx == 1
+    let seen = Vec.new<str>()
+    for m in p_rx.find_all_scratch("alpha beta", mut p_scratch) {
+        if m.group_owned(name_idx, "alpha beta") is .Some(val) {
+            seen.push(val)
+        }
+    }
+    assert seen.len() == 2 && seen[0] == "alpha" && seen[1] == "beta"
+}

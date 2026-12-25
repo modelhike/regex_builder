@@ -1,0 +1,166 @@
+namespace regex_builder
+
+/// Appends literal text to `out`, escaping every regular-expression metacharacter.
+priv fn push_escaped_literal(mut out: std.bytes.Bytes, text: str) {
+    for ch: u32 in text.chars() {
+        if ch == '\\' || ch == '.' || ch == '+' || ch == '*' || ch == '?' || ch == '('
+            || ch == ')' || ch == '|' || ch == '[' || ch == ']' || ch == '{' || ch == '}'
+            || ch == '^' || ch == '$' {
+            out.push_byte('\\')
+        }
+        let _ = out.push_scalar(ch)
+    }
+}
+
+/// Escapes every regular-expression metacharacter in literal text.
+pub fn escape_literal(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    push_escaped_literal(mut out, text)
+    out.to_str() ?? ""
+}
+
+/// Whether `pattern` contains an unescaped alternation separator at parenthesis depth zero
+/// outside every character class.
+priv fn has_top_level_alt(pattern: str) -> bool {
+    let depth: u64 = 0
+    let class_depth: u64 = 0
+    let escaped = false
+    for ch: u32 in pattern.chars() {
+        if escaped {
+            escaped = false
+        } else if ch == '\\' {
+            escaped = true
+        } else if ch == '[' {
+            class_depth += 1
+        } else if ch == ']' {
+            if class_depth > 0 {
+                class_depth -= 1
+            }
+        } else if class_depth == 0 {
+            if ch == '(' {
+                depth += 1
+            } else if ch == ')' {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if ch == '|' && depth == 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `pattern` contains a nested-class set operation (`&&[`, `--[`, or `~~[`) inside a
+/// character class. Escapes and nested brackets are respected so raw fragments cannot silently
+/// change meaning when compiled by the PCRE engine.
+priv fn has_class_set_ops_pattern(pattern: str) -> bool {
+    let depth: u64 = 0
+    let escaped = false
+    let i: u64 = 0
+    while i < pattern.len() {
+        let ch = pattern.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+        } else if ch == '[' {
+            depth += 1
+        } else if ch == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if depth > 0 && i + 2 < pattern.len() && pattern.byte(i + 2) == '[' {
+            let next = pattern.byte(i + 1)
+            if (ch == '&' && next == '&') || (ch == '-' && next == '-') || (ch == '~' && next == '~') {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Appends one validated scalar to a byte buffer as UTF-8.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, ch: u32) fails { BuildError } {
+    if ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff) {
+        fail .InvalidScalar { code: ch }
+    }
+    let _ = out.push_scalar(ch)
+}
+
+/// Appends one character-class scalar, escaping class metacharacters.
+priv fn escape_class_char(mut out: std.bytes.Bytes, ch: u32) fails { BuildError } {
+    if ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff) {
+        fail .InvalidScalar { code: ch }
+    }
+    if ch == '\\' || ch == ']' || ch == '[' || ch == '-' || ch == '^' || ch == '&' || ch == '~' {
+        out.push_byte('\\')
+    }
+    push_utf8_scalar(mut out, ch)?
+}
+
+/// Appends every scalar in `chars`, escaping character-class metacharacters.
+priv fn escape_class_chars(mut out: std.bytes.Bytes, chars: str) {
+    for ch: u32 in chars.chars() {
+        if ch == '\\' || ch == ']' || ch == '[' || ch == '-' || ch == '^' || ch == '&' || ch == '~' {
+            out.push_byte('\\')
+        }
+        let _ = out.push_scalar(ch)
+    }
+}
+
+/// Wraps an alternation before it is concatenated with another fragment.
+priv fn wrap_for_seq(src: str, prec: Prec) -> str {
+    if prec is .Alt {
+        "(?:$src)"
+    } else {
+        src.clone()
+    }
+}
+
+/// Wraps every non-atomic or empty fragment before a quantifier is applied.
+priv fn wrap_for_quantifier(src: str, prec: Prec) -> str {
+    if src.is_empty() || !(prec is .Atom) {
+        "(?:$src)"
+    } else {
+        src.clone()
+    }
+}
+
+/// Whether `name` is an ASCII identifier accepted for capture names.
+priv fn is_valid_group_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = true
+    for ch: u32 in name.chars() {
+        if first {
+            if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_') {
+                return false
+            }
+            first = false
+        } else if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `flags` contains only supported inline-flag letters and at most one minus sign.
+priv fn is_valid_flags(flags: str) -> bool {
+    if flags.is_empty() { return false }
+    let minuses: u64 = 0
+    let letters: u64 = 0
+    for ch: u32 in flags.chars() {
+        if ch == '-' {
+            minuses += 1
+            if minuses > 1 { return false }
+        } else if ch == 'i' || ch == 'm' || ch == 's' || ch == 'u' || ch == 'x' || ch == 'U' || ch == 'R' {
+            letters += 1
+        } else {
+            return false
+        }
+    }
+    letters > 0
+}

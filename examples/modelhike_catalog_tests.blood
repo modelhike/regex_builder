@@ -1,0 +1,1647 @@
+namespace regex_builder
+
+/// Returns whether `pat` matches all of `hay`.
+priv fn catalog_whole(pat: Pat, hay: str) -> bool fails { BuildError } {
+    let rx = pat.compile()?
+    rx.is_whole_match(hay)
+}
+
+/// Returns whether `pat` matches anywhere in `hay`.
+priv fn catalog_found(pat: Pat, hay: str) -> bool fails { BuildError } {
+    let rx = pat.compile()?
+    rx.is_match(hay)
+}
+
+/// Returns the first match span of `pat` in `hay`.
+priv fn catalog_span(pat: Pat, hay: str) -> Option<Span> fails { BuildError } {
+    let rx = pat.compile()?
+    let .Some(m) = rx.first_match(hay) else { return .None }
+    .Some(m.span())
+}
+
+/// Returns the first prefix-match span of `pat` in `hay`.
+priv fn catalog_prefix_span(pat: Pat, hay: str) -> Option<Span> fails { BuildError } {
+    let rx = pat.compile()?
+    let .Some(m) = rx.prefix_match(hay) else { return .None }
+    .Some(m.span())
+}
+
+/// Returns one numbered capture from the first match of `pat` in `hay`.
+priv fn catalog_group(pat: Pat, hay: str, idx: u64) -> Option<str> fails { BuildError } {
+    let rx = pat.compile()?
+    let .Some(m) = rx.first_match(hay) else { return .None }
+    m.group_owned(idx, hay)
+}
+
+/// Returns one numbered capture from the whole match of `pat` in `hay`.
+priv fn catalog_whole_group(pat: Pat, hay: str, idx: u64) -> Option<str> fails { BuildError } {
+    let rx = pat.compile()?
+    let .Some(m) = rx.whole_match(hay) else { return .None }
+    m.group_owned(idx, hay)
+}
+
+/// Zero or more whitespace scalars.
+priv fn mh_whitespace() -> Pat {
+    build { p =>
+        p.whitespaces()
+    }
+}
+
+/// One or more whitespace scalars, used by statement syntax.
+priv fn mh_whitespace1() -> Pat {
+    build { p =>
+        p.whitespaces1()
+    }
+}
+
+/// One or more non-whitespace scalars.
+priv fn mh_non_whitespace() -> Pat {
+    build { p =>
+        p.one_or_more { q =>
+            q.non_whitespace()
+        }
+    }
+}
+
+/// One or more any-scalar matches, reluctant.
+priv fn mh_anything() -> Pat {
+    build { p =>
+        p.one_or_more_reluctant { q =>
+            q.any()
+        }
+    }
+}
+
+/// Zero or more any-scalar matches, eager.
+priv fn mh_any_star() -> Pat {
+    build { p =>
+        p.zero_or_more { q =>
+            q.any()
+        }
+    }
+}
+
+/// The first scalar of a ModelHike identifier.
+priv fn mh_ident_start() -> Pat {
+    char_class { cc =>
+        cc.any_of("_")
+        cc.range('A', 'Z')
+        cc.range('a', 'z')
+    }
+}
+
+/// The first scalar of an object/property identifier.
+priv fn mh_object_start() -> Pat {
+    char_class { cc =>
+        cc.any_of("@_")
+        cc.range('A', 'Z')
+        cc.range('a', 'z')
+    }
+}
+
+/// Alphanumeric tail scalars plus caller-supplied punctuation.
+priv fn mh_ident_tail(chars: str) -> Pat {
+    char_class { cc =>
+        cc.any_of(chars)
+        cc.range('A', 'Z')
+        cc.range('a', 'z')
+        cc.range('0', '9')
+    }
+}
+
+/// Identifier-like name permitting inner spaces.
+priv fn mh_name_with_whitespace() -> Pat {
+    build { p =>
+        p.add(mh_ident_start())
+        p.zero_or_more_pat(mh_ident_tail("_- "))
+    }
+}
+
+/// Identifier-like variable name.
+priv fn mh_variable() -> Pat {
+    build { p =>
+        p.add(mh_ident_start())
+        p.zero_or_more_pat(mh_ident_tail("_-"))
+    }
+}
+
+/// Object-property path pattern.
+priv fn mh_object_property() -> Pat {
+    build { p =>
+        p.add(mh_object_start())
+        p.zero_or_more_pat(mh_ident_tail("._-"))
+    }
+}
+
+/// Variable or object-property pattern.
+priv fn mh_variable_or_object_property() -> Pat {
+    choice { c =>
+        c.add(mh_object_property())
+        c.add(mh_variable())
+    }
+}
+
+/// Integer literal pattern.
+priv fn mh_integer() -> Pat {
+    build { p =>
+        p.one_or_more { q =>
+            q.digit()
+        }
+    }
+}
+
+/// Double literal pattern.
+priv fn mh_double() -> Pat {
+    build { p =>
+        p.add(mh_integer())
+        p.lit(".")
+        p.add(mh_integer())
+    }
+}
+
+/// Capturing double literal pattern.
+priv fn mh_double_literal_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_double())
+    }
+}
+
+/// Capturing integer literal pattern.
+priv fn mh_integer_literal_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_integer())
+    }
+}
+
+/// Capturing numeric literal choice pattern.
+priv fn mh_number_literal_capturing() -> Pat {
+    choice { c =>
+        c.add(mh_double_literal_capturing())
+        c.add(mh_integer_literal_capturing())
+    }
+}
+
+/// A single-quoted ModelHike string literal, without escapes.
+priv fn mh_single_quoted_string() -> Pat {
+    build { p =>
+        p.lit("'")
+        p.zero_or_more { q =>
+            q.none_of("'")
+        }
+        p.lit("'")
+    }
+}
+
+/// A double-quoted ModelHike string literal, without escapes.
+priv fn mh_double_quoted_string() -> Pat {
+    build { p =>
+        p.lit("\"")
+        p.zero_or_more { q =>
+            q.none_of("\"")
+        }
+        p.lit("\"")
+    }
+}
+
+/// Single- or double-quoted string literal pattern.
+priv fn mh_string_literal() -> Pat {
+    choice { c =>
+        c.add(mh_single_quoted_string())
+        c.add(mh_double_quoted_string())
+    }
+}
+
+/// The capturing single-quoted branch of `stringLiteralPattern_Capturing`.
+priv fn mh_single_quoted_string_capturing() -> Pat {
+    build { p =>
+        p.lit("'")
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.none_of("'")
+            }
+        }
+        p.lit("'")
+    }
+}
+
+/// The capturing double-quoted branch of `stringLiteralPattern_Capturing`.
+priv fn mh_double_quoted_string_capturing() -> Pat {
+    build { p =>
+        p.lit("\"")
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.none_of("\"")
+            }
+        }
+        p.lit("\"")
+    }
+}
+
+/// Capturing single- or double-quoted string literal pattern.
+priv fn mh_string_literal_capturing() -> Pat {
+    choice { c =>
+        c.add(mh_single_quoted_string_capturing())
+        c.add(mh_double_quoted_string_capturing())
+    }
+}
+
+/// Function-name pattern.
+priv fn mh_function_name() -> Pat {
+    mh_name_with_whitespace()
+}
+
+/// Capturing function-name pattern.
+priv fn mh_function_name_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_function_name())
+    }
+}
+
+/// Valid scalar/value pattern.
+priv fn mh_valid_value() -> Pat {
+    choice { c =>
+        c.add(mh_double())
+        c.add(mh_integer())
+        c.add(mh_string_literal())
+        c.add(mh_object_property())
+        c.add(mh_variable())
+    }
+}
+
+/// Valid string-producing value pattern.
+priv fn mh_valid_string_value() -> Pat {
+    choice { c =>
+        c.add(mh_string_literal())
+        c.add(mh_object_property())
+        c.add(mh_variable())
+    }
+}
+
+/// Optional whitespace and an optional `//` tail.
+priv fn mh_comments() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.optional { q =>
+            q.lit("//")
+            q.add(mh_any_star())
+        }
+    }
+}
+
+/// Capturing content pattern that stops before comments.
+priv fn mh_anything_till_comments_capturing() -> Pat {
+    build { p =>
+        p.capture { q =>
+            q.one_or_more { r =>
+                r.neg_lookahead_lit("//")
+                r.any()
+            }
+        }
+    }
+}
+
+/// Capturing modifier-chain suffix pattern.
+priv fn mh_modifiers_for_expression_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.optional { q =>
+            q.lit("|")
+            q.add(mh_anything_till_comments_capturing())
+            q.whitespaces()
+        }
+    }
+}
+
+test "catalog common scalar patterns match expected positive and negative inputs" {
+    assert catalog_whole(mh_whitespace(), " \t")?
+    assert catalog_whole(mh_whitespace(), "")?
+    assert !catalog_whole(mh_whitespace(), "x")?
+    assert catalog_whole(mh_non_whitespace(), "abc123")?
+    assert !catalog_whole(mh_non_whitespace(), "abc def")?
+    assert catalog_whole(mh_anything(), "a\nb")?
+    assert !catalog_whole(mh_anything(), "")?
+
+    assert catalog_whole(mh_name_with_whitespace(), "Flight Number")?
+    assert catalog_whole(mh_name_with_whitespace(), "_private-1")?
+    assert !catalog_whole(mh_name_with_whitespace(), "1abc")?
+    assert catalog_whole(mh_variable(), "flight_key-1")?
+    assert !catalog_whole(mh_variable(), "flight key")?
+    assert catalog_whole(mh_object_property(), "@loop.index")?
+    assert catalog_whole(mh_variable_or_object_property(), "plain_name")?
+    assert catalog_whole(mh_variable_or_object_property(), "@object.prop")?
+    assert !catalog_whole(mh_variable_or_object_property(), "1name")?
+}
+
+test "catalog number and string literal patterns preserve captures" {
+    assert catalog_whole(mh_integer(), "123")?
+    assert !catalog_whole(mh_integer(), "12.3")?
+    assert catalog_whole(mh_double(), "12.3")?
+    assert !catalog_whole(mh_double(), "12")?
+
+    assert catalog_whole_group(mh_number_literal_capturing(), "12.5", 1)? == .Some("12.5")
+    assert catalog_whole_group(mh_number_literal_capturing(), "12.5", 2)? is .None
+    assert catalog_whole_group(mh_number_literal_capturing(), "12", 1)? is .None
+    assert catalog_whole_group(mh_number_literal_capturing(), "12", 2)? == .Some("12")
+    assert !catalog_whole(mh_number_literal_capturing(), "x12")?
+
+    assert catalog_whole(mh_string_literal(), "'abc'")?
+    assert catalog_whole(mh_string_literal(), "\"abc def\"")?
+    assert !catalog_whole(mh_string_literal(), "'abc")?
+    assert catalog_whole_group(mh_string_literal_capturing(), "'abc'", 1)? == .Some("abc")
+    assert catalog_whole_group(mh_string_literal_capturing(), "'abc'", 2)? is .None
+    assert catalog_whole_group(mh_string_literal_capturing(), "\"xyz\"", 1)? is .None
+    assert catalog_whole_group(mh_string_literal_capturing(), "\"xyz\"", 2)? == .Some("xyz")
+
+    assert catalog_whole(mh_valid_value(), "42")?
+    assert catalog_whole(mh_valid_value(), "4.2")?
+    assert catalog_whole(mh_valid_value(), "'text'")?
+    assert catalog_whole(mh_valid_value(), "@obj.prop")?
+    assert !catalog_whole(mh_valid_value(), "unclosed'")?
+    assert catalog_whole(mh_valid_string_value(), "\"text\"")?
+    assert !catalog_whole(mh_valid_string_value(), "42")?
+}
+
+test "catalog comments modifiers and anything-until-comments" {
+    assert catalog_whole(mh_comments(), "   // trailing comment")?
+    assert catalog_whole(mh_comments(), "   ")? 
+    assert !catalog_whole(mh_comments(), "x // no")?
+
+    let till = mh_anything_till_comments_capturing()
+    assert catalog_prefix_span(till, "abc // tail")? == .Some(Span { lo: 0, hi: 4 })
+    assert catalog_group(till, "abc // tail", 1)? == .Some("abc ")
+    assert catalog_span(till, "")? is .None
+    assert catalog_span(till, "// now")? == .Some(Span { lo: 1, hi: 6 })
+    assert catalog_group(till, "// now", 1)? == .Some("/ now")
+
+    let mods = mh_modifiers_for_expression_capturing()
+    assert catalog_whole(mods, "  |trim  ")?
+    assert catalog_whole_group(mods, "  |trim  ", 1)? == .Some("trim  ")
+    assert catalog_whole(mods, "   ")?
+    assert !catalog_whole(mods, "|")?
+}
+
+/// A type-starting ASCII letter.
+priv fn mh_type_start() -> Pat {
+    char_class { cc =>
+        cc.range('A', 'Z')
+        cc.range('a', 'z')
+    }
+}
+
+/// Property type pattern (notably permits comma and backslash in its tail).
+priv fn mh_property_type() -> Pat {
+    build { p =>
+        p.add(mh_type_start())
+        p.zero_or_more_pat(mh_ident_tail("_-@ .\","))
+    }
+}
+
+/// Parameter type pattern (excludes comma but permits backslash and quote in its tail).
+priv fn mh_parameter_type() -> Pat {
+    build { p =>
+        p.add(mh_type_start())
+        p.zero_or_more_pat(mh_ident_tail("_-@ .\""))
+    }
+}
+
+/// Capturing named parameter item.
+priv fn mh_named_parameter_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_variable())
+        p.whitespaces()
+        p.lit(":")
+        p.whitespaces()
+        p.capture { q =>
+            q.add(mh_parameter_type())
+            q.optional_lit("[]")
+        }
+    }
+}
+
+/// Capturing separator-terminated named parameter item.
+priv fn mh_named_parameters_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.add(mh_named_parameter_capturing())
+        p.whitespaces()
+        p.optional_lit(",")
+        p.whitespaces()
+    }
+}
+
+/// Capturing named argument item.
+priv fn mh_named_argument_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_variable())
+        p.whitespaces()
+        p.lit(":")
+        p.whitespaces()
+        p.capture_pat(mh_valid_value())
+    }
+}
+
+/// Capturing separator-terminated named argument item.
+priv fn mh_named_arguments_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.add(mh_named_argument_capturing())
+        p.whitespaces()
+        p.optional_lit(",")
+        p.whitespaces()
+    }
+}
+
+/// Capturing unnamed argument item.
+priv fn mh_unnamed_argument_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_valid_value())
+    }
+}
+
+/// Capturing separator-terminated unnamed argument item.
+priv fn mh_unnamed_arguments_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.add(mh_unnamed_argument_capturing())
+        p.whitespaces()
+        p.optional_lit(",")
+        p.whitespaces()
+    }
+}
+
+/// One non-capturing named argument.
+priv fn mh_named_argument() -> Pat {
+    build { p =>
+        p.add(mh_variable())
+        p.whitespaces()
+        p.lit(":")
+        p.whitespaces()
+        p.add(mh_valid_value())
+    }
+}
+
+/// One non-capturing unnamed argument.
+priv fn mh_unnamed_argument() -> Pat {
+    mh_valid_value()
+}
+
+/// The non-capturing repeatable named-argument list body.
+priv fn mh_named_arguments() -> Pat {
+    build { p =>
+        p.zero_or_more { q =>
+            q.whitespaces()
+            q.add(mh_named_argument())
+            q.whitespaces()
+            q.optional_lit(",")
+            q.whitespaces()
+        }
+    }
+}
+
+/// The non-capturing repeatable unnamed-argument list body.
+priv fn mh_unnamed_arguments() -> Pat {
+    build { p =>
+        p.zero_or_more { q =>
+            q.whitespaces()
+            q.add(mh_unnamed_argument())
+            q.whitespaces()
+            q.optional_lit(",")
+            q.whitespaces()
+        }
+    }
+}
+
+/// Capturing general function-invocation pattern.
+priv fn mh_function_invocation_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_function_name())
+        p.lit("(")
+        p.whitespaces()
+        p.capture { q =>
+            q.zero_or_more_reluctant { r =>
+                r.any()
+            }
+        }
+        p.whitespaces()
+        p.lit(")")
+    }
+}
+
+/// Capturing unnamed-argument function-invocation pattern.
+priv fn mh_function_invocation_unnamed_args_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_function_name())
+        p.whitespaces()
+        p.lit("(")
+        p.whitespaces()
+        p.capture_pat(mh_unnamed_arguments())
+        p.whitespaces()
+        p.lit(")")
+        p.add(mh_comments())
+    }
+}
+
+/// Capturing named-argument function-invocation pattern.
+priv fn mh_function_invocation_named_args_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_function_name())
+        p.lit("(")
+        p.capture_pat(mh_named_arguments())
+        p.lit(")")
+    }
+}
+
+test "catalog parameter type and parameter-item regexes" {
+    assert catalog_whole(mh_property_type(), "String")?
+    assert catalog_whole(mh_property_type(), "Reference@Station")?
+    assert catalog_whole(mh_property_type(), "A,B")?
+    assert !catalog_whole(mh_property_type(), "1String")?
+    assert catalog_whole(mh_parameter_type(), "String")?
+    assert !catalog_whole(mh_parameter_type(), "A,B")?
+
+    let param = mh_named_parameter_capturing()
+    assert catalog_whole(param, "userId: Int")?
+    assert catalog_whole_group(param, "userId: Int[]", 1)? == .Some("userId")
+    assert catalog_whole_group(param, "userId: Int[]", 2)? == .Some("Int[]")
+    assert !catalog_whole(param, "userId Int")?
+
+    let params = mh_named_parameters_capturing()
+    assert catalog_prefix_span(params, " userId: Int, next: String")? == .Some(Span { lo: 0, hi: 14 })
+    assert catalog_group(params, " userId: Int,", 1)? == .Some("userId")
+    assert catalog_group(params, " userId: Int,", 2)? == .Some("Int")
+}
+
+test "catalog argument item regexes preserve exact captures" {
+    let named = mh_named_argument_capturing()
+    assert catalog_whole(named, "count: 42")?
+    assert catalog_whole_group(named, "count: 42", 1)? == .Some("count")
+    assert catalog_whole_group(named, "count: 42", 2)? == .Some("42")
+    assert !catalog_whole(named, "count 42")?
+
+    let nameds = mh_named_arguments_capturing()
+    assert catalog_group(nameds, " name: 'abc',", 1)? == .Some("name")
+    assert catalog_group(nameds, " name: 'abc',", 2)? == .Some("'abc'")
+
+    let unnamed = mh_unnamed_argument_capturing()
+    assert catalog_whole(unnamed, "\"abc\"")?
+    assert catalog_whole_group(unnamed, "\"abc\"", 1)? == .Some("\"abc\"")
+    assert !catalog_whole(unnamed, "not closed")?
+
+    let unnameds = mh_unnamed_arguments_capturing()
+    assert catalog_group(unnameds, " 42,", 1)? == .Some("42")
+}
+
+test "catalog function invocation forms capture names and argument bodies" {
+    let generic = mh_function_invocation_capturing()
+    assert catalog_whole(generic, "render row(a: 1, 'x')")?
+    assert catalog_whole_group(generic, "render row(a: 1, 'x')", 1)? == .Some("render row")
+    assert catalog_whole_group(generic, "render row(a: 1, 'x')", 2)? == .Some("a: 1, 'x'")
+    assert !catalog_whole(generic, "render row")?
+
+    let unnamed = mh_function_invocation_unnamed_args_capturing()
+    assert catalog_whole(unnamed, "render row(42, 'x') // comment")?
+    assert catalog_whole_group(unnamed, "render row(42, 'x')", 1)? == .Some("render row")
+    assert catalog_whole_group(unnamed, "render row(42, 'x')", 2)? == .Some("42, 'x'")
+    assert !catalog_whole(unnamed, "render row(42, 'x'")?
+
+    let named = mh_function_invocation_named_args_capturing()
+    assert catalog_whole(named, "renderRow(count: 42, label: 'x')")?
+    assert catalog_whole_group(named, "renderRow(count: 42, label: 'x')", 1)? == .Some("renderRow")
+    assert catalog_whole_group(named, "renderRow(count: 42, label: 'x')", 2)? == .Some("count: 42, label: 'x'")
+    assert !catalog_whole(named, "renderRow(42)")?
+}
+
+/// Comma-separated valid values inside one tag argument list.
+priv fn mh_tag_args() -> Pat {
+    build { p =>
+        p.zero_or_more { q =>
+            q.whitespaces()
+            q.add(mh_valid_value())
+            q.whitespaces()
+            q.optional_lit(",")
+            q.whitespaces()
+        }
+    }
+}
+
+/// One or more whitespace-prefixed tags, without captures.
+priv fn mh_tags() -> Pat {
+    build { p =>
+        p.one_or_more { q =>
+            q.whitespaces()
+            q.lit("#")
+            q.add(mh_variable())
+            q.optional { r =>
+                r.whitespaces()
+                r.lit("(")
+                r.whitespaces()
+                r.add(mh_tag_args())
+                r.whitespaces()
+                r.lit(")")
+            }
+        }
+    }
+}
+
+/// Capturing tag-item pattern for one separator position in a tag list.
+priv fn mh_tags_capturing() -> Pat {
+    build { p =>
+        p.one_or_more { q =>
+            q.whitespaces()
+            q.lit("#")
+            q.capture_pat(mh_variable())
+            q.optional { r =>
+                r.whitespaces()
+                r.lit("(")
+                r.whitespaces()
+                r.capture_pat(mh_tag_args())
+                r.whitespaces()
+                r.lit(")")
+            }
+        }
+    }
+}
+
+/// One non-capturing technical-implication bracket segment.
+priv fn mh_bracket_segment() -> Pat {
+    build { p =>
+        p.optional { q =>
+            q.whitespaces()
+        }
+        p.lit("[")
+        p.zero_or_more { q =>
+            q.neg_lookahead_lit("]")
+            q.any()
+        }
+        p.lit("]")
+    }
+}
+
+/// Capturing technical-implications suffix pattern.
+priv fn mh_technical_implications_capturing() -> Pat {
+    build { p =>
+        p.capture { q =>
+            q.one_or_more_pat(mh_bracket_segment())
+        }
+    }
+}
+
+/// Capturing inner text of one technical-implication bracket.
+priv fn mh_technical_implication_bracket_inner_capturing() -> Pat {
+    build { p =>
+        p.optional { q =>
+            q.whitespaces()
+        }
+        p.lit("[")
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.neg_lookahead_lit("]")
+                r.any()
+            }
+        }
+        p.lit("]")
+    }
+}
+
+/// Capturing valid-value-set suffix pattern.
+priv fn mh_property_valid_value_set() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.lit("<")
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.whitespaces()
+                r.add(mh_valid_value())
+                r.whitespaces()
+                r.optional_lit(",")
+            }
+        }
+        p.lit(">")
+    }
+}
+
+/// Capturing property default-value suffix pattern.
+priv fn mh_property_default_value_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.lit("=")
+        p.whitespaces()
+        p.neg_lookahead_lit("<")
+        p.capture { q =>
+            q.one_or_more { r =>
+                r.choice { c =>
+                    c.add(mh_string_literal())
+                    c.alt { s =>
+                        s.neg_lookahead { t =>
+                            t.whitespaces()
+                            t.choice_of_literals(["<", "{", "(", "#", "//"])
+                        }
+                        s.any()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Capturing property multiplicity suffix pattern.
+priv fn mh_property_type_multiplicity() -> Pat {
+    build { p =>
+        p.lit("[")
+        p.capture { q =>
+            q.optional { r =>
+                r.add(mh_integer())
+                r.lit("..")
+            }
+            q.lit("*")
+        }
+        p.lit("]")
+    }
+}
+
+/// One non-capturing ModelHike attribute.
+priv fn mh_attribute() -> Pat {
+    build { p =>
+        p.add(mh_variable())
+        p.whitespaces()
+        p.optional { q =>
+            q.choice_of_literals([":", "="])
+            q.whitespaces()
+            q.add(mh_valid_value())
+        }
+    }
+}
+
+/// Attribute list pattern, including its captured interior.
+priv fn mh_attributes() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.lit("(")
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.whitespaces()
+                r.add(mh_attribute())
+                r.whitespaces()
+                r.optional_lit(",")
+                r.whitespaces()
+            }
+        }
+        p.lit(")")
+        p.whitespaces()
+    }
+}
+
+priv fn mh_attribute_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_name_with_whitespace())
+        p.whitespaces()
+        p.optional { q =>
+            q.choice_of_literals([":", "="])
+            q.whitespaces()
+            q.capture_pat(mh_valid_value())
+        }
+    }
+}
+
+/// Capturing separator-terminated attribute item.
+priv fn mh_attributes_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.add(mh_attribute_capturing())
+        p.whitespaces()
+        p.optional_lit(",")
+        p.whitespaces()
+    }
+}
+
+/// Property constraint value pattern.
+priv fn mh_property_constraint_value() -> Pat {
+    build { p =>
+        p.one_or_more { q =>
+            q.neg_lookahead { r =>
+                r.whitespaces()
+                r.choice_of_literals([",", "}"])
+            }
+            q.any()
+        }
+    }
+}
+
+/// Property constraint-block pattern.
+priv fn mh_property_constraints() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.lit("{")
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.neg_lookahead_lit("}")
+                r.any()
+            }
+        }
+        p.lit("}")
+        p.whitespaces()
+    }
+}
+
+/// Capturing separator-terminated property-constraint item.
+priv fn mh_property_constraint_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.capture_pat(mh_name_with_whitespace())
+        p.whitespaces()
+        p.lit("=")
+        p.whitespaces()
+        p.capture_pat(mh_property_constraint_value())
+        p.whitespaces()
+        p.optional_lit(",")
+        p.whitespaces()
+    }
+}
+
+/// Capturing property line pattern.
+priv fn mh_property_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_name_with_whitespace())
+        p.whitespaces()
+        p.lit(":")
+        p.whitespaces()
+        p.capture_pat(mh_property_type())
+        p.whitespaces()
+        p.optional_pat(mh_property_type_multiplicity())
+        p.optional_pat(mh_property_default_value_capturing())
+        p.optional_pat(mh_property_valid_value_set())
+        p.optional_pat(mh_property_constraints())
+        p.optional_pat(mh_attributes())
+        p.optional_pat(mh_technical_implications_capturing())
+        p.optional { q =>
+            q.capture_pat(mh_tags())
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// Capturing derived-property/member line pattern.
+priv fn mh_derived_property_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_name_with_whitespace())
+        p.optional_pat(mh_attributes())
+        p.optional_pat(mh_technical_implications_capturing())
+        p.optional { q =>
+            q.capture_pat(mh_tags())
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// The optional return-type suffix shared by both method forms.
+priv fn mh_method_return_suffix(mut p: Builder) {
+    p.optional { q =>
+        q.whitespaces()
+        q.lit(":")
+        q.whitespaces()
+        q.capture { r =>
+            r.add(mh_property_type())
+            r.optional_lit("[]")
+        }
+    }
+}
+
+/// The attributes/implications/tags/comments suffix shared by member regexes.
+priv fn mh_member_suffix(mut p: Builder) {
+    p.whitespaces()
+    p.optional_pat(mh_attributes())
+    p.whitespaces()
+    p.optional_pat(mh_technical_implications_capturing())
+    p.whitespaces()
+    p.optional { q =>
+        q.capture_pat(mh_tags())
+    }
+    p.add(mh_comments())
+}
+
+/// Capturing method-signature pattern.
+priv fn mh_method_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_function_name())
+        p.whitespaces()
+        p.lit("(")
+        p.whitespaces()
+        p.capture { q =>
+            q.zero_or_more_reluctant { r =>
+                r.any()
+            }
+        }
+        p.whitespaces()
+        p.lit(")")
+        mh_method_return_suffix(mut p)
+        mh_member_suffix(mut p)
+    }
+}
+
+/// Capturing paramless method-signature pattern.
+priv fn mh_method_paramless_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_function_name())
+        mh_method_return_suffix(mut p)
+        mh_member_suffix(mut p)
+    }
+}
+
+/// Capturing method-argument item.
+priv fn mh_method_argument_capturing() -> Pat {
+    build { p =>
+        p.capture_pat(mh_variable())
+        p.whitespaces()
+        p.lit(":")
+        p.whitespaces()
+        p.capture_pat(mh_property_type())
+    }
+}
+
+/// Capturing separator-terminated method-argument item.
+priv fn mh_method_arguments_capturing() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.add(mh_method_argument_capturing())
+        p.whitespaces()
+        p.optional_lit(",")
+        p.whitespaces()
+    }
+}
+
+/// Capturing container/member name pattern, also shared by module/container/object/uiview-style names.
+priv fn mh_container_member_capturing() -> Pat {
+    mh_derived_property_capturing()
+}
+
+test "catalog tags and technical-implication regexes" {
+    assert catalog_whole(mh_tags(), " #identity(1,1) #async")?
+    assert catalog_whole(mh_tags(), " #simple")?
+    assert !catalog_whole(mh_tags(), "identity")?
+
+    let tagged = mh_tags_capturing()
+    assert catalog_prefix_span(tagged, " #identity(1,1) #async")? == .Some(Span { lo: 0, hi: 22 })
+    assert catalog_group(tagged, " #identity(1,1)", 1)? == .Some("identity")
+    assert catalog_group(tagged, " #identity(1,1)", 2)? == .Some("1,1")
+    assert catalog_group(tagged, " #simple", 2)? is .None
+
+    let tech = mh_technical_implications_capturing()
+    assert catalog_whole(tech, "[indexed] [pii]")?
+    assert catalog_whole_group(tech, " [indexed] [pii]", 1)? == .Some(" [indexed] [pii]")
+    assert !catalog_whole(tech, "indexed")?
+
+    let inner = mh_technical_implication_bracket_inner_capturing()
+    assert catalog_group(inner, " [review note]", 1)? == .Some("review note")
+    assert catalog_span(inner, " [review note]")? == .Some(Span { lo: 0, hi: 14 })
+    assert !catalog_whole(inner, "[]x")?
+}
+
+test "catalog property fragment regexes preserve captures" {
+    let values = mh_property_valid_value_set()
+    assert catalog_whole(values, " <draft, active>")?
+    assert catalog_whole_group(values, " <draft, active>", 1)? == .Some("draft, active")
+    assert !catalog_whole(values, " <> ")?
+
+    let mult = mh_property_type_multiplicity()
+    assert catalog_whole(mult, "[*]")?
+    assert catalog_whole(mult, "[0..*]")?
+    assert catalog_whole_group(mult, "[0..*]", 1)? == .Some("0..*")
+    assert !catalog_whole(mult, "[1..2]")?
+
+    let attr = mh_attribute_capturing()
+    assert catalog_whole(attr, "unique = true")?
+    assert catalog_whole_group(attr, "unique = true", 1)? == .Some("unique ")
+    assert catalog_whole_group(attr, "unique = true", 2)? == .Some("true")
+    assert catalog_whole_group(attr, "pk", 2)? is .None
+
+    let attrs = mh_attributes_capturing()
+    assert catalog_group(attrs, " unique = true,", 1)? == .Some("unique ")
+    assert catalog_group(attrs, " unique = true,", 2)? == .Some("true")
+
+    let constraint = mh_property_constraint_capturing()
+    assert catalog_group(constraint, " min = 1,", 1)? == .Some("min ")
+    assert catalog_group(constraint, " min = 1,", 2)? == .Some("1")
+    assert catalog_span(constraint, " max = 10 }")? == .Some(Span { lo: 0, hi: 10 })
+}
+
+test "catalog property default constraints and attributes composites" {
+    let default_value = mh_property_default_value_capturing()
+    assert catalog_prefix_span(default_value, " = \"abc\" <draft>")? == .Some(Span { lo: 0, hi: 8 })
+    assert catalog_group(default_value, " = \"abc\" <draft>", 1)? == .Some("\"abc\"")
+    assert catalog_group(default_value, " = 42 {min = 1}", 1)? == .Some("42")
+    assert catalog_span(default_value, " =")? is .None
+
+    let constraints = mh_property_constraints()
+    assert catalog_whole(constraints, " {min = 1, max = 10} ")?
+    assert catalog_whole_group(constraints, " {min = 1, max = 10} ", 1)? == .Some("min = 1, max = 10")
+    assert !catalog_whole(constraints, " {min = 1")?
+
+    let attrs = mh_attributes()
+    assert catalog_whole(attrs, " (pk, unique = true) ")?
+    assert catalog_whole_group(attrs, " (pk, unique = true) ", 1)? == .Some("pk, unique = true")
+    assert !catalog_whole(attrs, " (unique = ) ")?
+}
+
+test "catalog full property composite captures all nine sections" {
+    let property = mh_property_capturing()
+    let line = "flightNumber: String [0..*] = \"abc\" <draft, active> {min = 1, max = 10} (pk, unique = true) [indexed] [pii] #tags(1, 2) // comment"
+    assert catalog_whole(property, line)?
+    assert catalog_whole_group(property, line, 1)? == .Some("flightNumber")
+    assert catalog_whole_group(property, line, 2)? == .Some("String ")
+    assert catalog_whole_group(property, line, 3)? == .Some("0..*")
+    assert catalog_whole_group(property, line, 4)? == .Some("\"abc\"")
+    assert catalog_whole_group(property, line, 5)? == .Some("draft, active")
+    assert catalog_whole_group(property, line, 6)? == .Some("min = 1, max = 10")
+    assert catalog_whole_group(property, line, 7)? == .Some("pk, unique = true")
+    assert catalog_whole_group(property, line, 8)? == .Some("[indexed] [pii]")
+    assert catalog_whole_group(property, line, 9)? == .Some(" #tags(1, 2)")
+
+    let simple = "name: String // comment"
+    assert catalog_whole(property, simple)?
+    assert catalog_whole_group(property, simple, 1)? == .Some("name")
+    assert catalog_whole_group(property, simple, 3)? is .None
+    assert catalog_whole_group(property, simple, 9)? is .None
+    assert !catalog_whole(property, "name String")?
+    assert !catalog_whole(property, "name: <>")?
+}
+
+test "catalog derived property and container-member composite" {
+    let derived = mh_derived_property_capturing()
+    let line = "fullName (derived = true) [computed] #readonly // comment"
+    assert catalog_whole(derived, line)?
+    assert catalog_whole_group(derived, line, 1)? == .Some("fullName ")
+    assert catalog_whole_group(derived, line, 2)? == .Some("derived = true")
+    assert catalog_whole_group(derived, line, 3)? == .Some("[computed]")
+    assert catalog_whole_group(derived, line, 4)? == .Some(" #readonly")
+    assert !catalog_whole(derived, "fullName (broken = )")?
+
+    let member = mh_container_member_capturing()
+    assert catalog_whole(member, "Booking API (kind = service) [public] #entry // comment")?
+    assert catalog_whole_group(member, "Booking API (kind = service) [public] #entry // comment", 1)? == .Some("Booking API ")
+    assert catalog_whole_group(member, "Booking API (kind = service) [public] #entry // comment", 2)? == .Some("kind = service")
+    assert !catalog_whole(member, "Booking API (kind = )")?
+}
+
+test "catalog method and paramless-method composites" {
+    let method = mh_method_capturing()
+    let line = "updateFlight(flightNumber: String, count: Int): Result(sync = true) [db] #mutating // comment"
+    assert catalog_whole(method, line)?
+    assert catalog_whole_group(method, line, 1)? == .Some("updateFlight")
+    assert catalog_whole_group(method, line, 2)? == .Some("flightNumber: String, count: Int")
+    assert catalog_whole_group(method, line, 3)? == .Some("Result")
+    assert catalog_whole_group(method, line, 4)? == .Some("sync = true")
+    assert catalog_whole_group(method, line, 5)? == .Some("[db]")
+    assert catalog_whole_group(method, line, 6)? == .Some("#mutating")
+    assert !catalog_whole(method, "updateFlight(flightNumber: String")?
+
+    let bare = "saveAll() // comment"
+    assert catalog_whole(method, bare)?
+    assert catalog_whole_group(method, bare, 2)? == .Some("")
+    assert catalog_whole_group(method, bare, 3)? is .None
+
+    let paramless = mh_method_paramless_capturing()
+    let plain = "resetState: Void(sync = true) [db] #mutating // comment"
+    assert catalog_whole(paramless, plain)?
+    assert catalog_whole_group(paramless, plain, 1)? == .Some("resetState")
+    assert catalog_whole_group(paramless, plain, 2)? == .Some("Void")
+    assert catalog_whole_group(paramless, plain, 3)? == .Some("sync = true")
+    assert catalog_whole_group(paramless, plain, 4)? == .Some("[db]")
+    assert catalog_whole_group(paramless, plain, 5)? == .Some("#mutating")
+    assert !catalog_whole(paramless, "resetState(")?
+}
+
+test "catalog method argument item regex" {
+    let argument = mh_method_argument_capturing()
+    assert catalog_whole(argument, "flightNumber: String")?
+    assert catalog_whole_group(argument, "flightNumber: String", 1)? == .Some("flightNumber")
+    assert catalog_whole_group(argument, "flightNumber: String", 2)? == .Some("String")
+    assert !catalog_whole(argument, "flightNumber String")?
+
+    let arguments = mh_method_arguments_capturing()
+    assert catalog_prefix_span(arguments, " flightNumber: String, count: Int")? == .Some(Span { lo: 0, hi: 28 })
+    assert catalog_group(arguments, " flightNumber: String,", 1)? == .Some("flightNumber")
+    assert catalog_group(arguments, " flightNumber: String,", 2)? == .Some("String,")
+}
+
+/// Expression-tokenizer open-paren pattern.
+priv fn mh_token_open_paren() -> Pat {
+    lit("(")
+}
+
+/// Expression-tokenizer close-paren pattern.
+priv fn mh_token_close_paren() -> Pat {
+    lit(")")
+}
+
+/// Expression-tokenizer word-run pattern.
+priv fn mh_token_word_run() -> Pat {
+    build { p =>
+        p.one_or_more { q =>
+            q.negated_char_class { cc =>
+                cc.any_of("()[]\"'")
+                cc.whitespace()
+            }
+        }
+    }
+}
+
+/// Inline function-call delimiter pattern.
+priv fn mh_inline_fn_call_regex() -> Pat {
+    build { p =>
+        p.optional { q =>
+            q.lit("={{")
+            q.capture { r =>
+                r.zero_or_more { s =>
+                    s.neg_lookahead_lit("}}=")
+                    s.any()
+                }
+            }
+            q.lit("}}=")
+        }
+    }
+}
+
+/// Print-expression delimiter pattern.
+priv fn mh_print_expression_regex() -> Pat {
+    build { p =>
+        p.optional { q =>
+            q.lit("{{")
+            q.capture { r =>
+                r.zero_or_more { s =>
+                    s.neg_lookahead_lit("}}")
+                    s.any()
+                }
+            }
+            q.lit("}}")
+        }
+    }
+}
+
+/// Content-line decomposition pattern.
+priv fn mh_content_line_regex() -> Pat {
+    build { p =>
+        p.capture { q =>
+            q.zero_or_more { r =>
+                r.neg_lookahead_lit("={{")
+                r.neg_lookahead_lit("{{")
+                r.any()
+            }
+        }
+        p.add(mh_inline_fn_call_regex())
+        p.add(mh_print_expression_regex())
+    }
+}
+
+/// Print-expression/modifier splitting pattern.
+priv fn mh_print_expression_content_regex() -> Pat {
+    build { p =>
+        p.whitespaces()
+        p.capture_pat(mh_anything())
+        p.add(mh_modifiers_for_expression_capturing())
+    }
+}
+
+test "catalog evaluator tokenizer regexes prefix-match exactly" {
+    let open_paren = mh_token_open_paren()
+    assert catalog_prefix_span(open_paren, "(x")? == .Some(Span { lo: 0, hi: 1 })
+    assert catalog_prefix_span(open_paren, "x(")? is .None
+
+    let close_paren = mh_token_close_paren()
+    assert catalog_prefix_span(close_paren, ")x")? == .Some(Span { lo: 0, hi: 1 })
+    assert catalog_prefix_span(close_paren, "x)")? is .None
+
+    let strings = mh_string_literal()
+    assert catalog_prefix_span(strings, "'a b' rest")? == .Some(Span { lo: 0, hi: 5 })
+    assert catalog_prefix_span(strings, "\"a b\" rest")? == .Some(Span { lo: 0, hi: 5 })
+    assert catalog_prefix_span(strings, "'unclosed")? is .None
+
+    let word = mh_token_word_run()
+    assert catalog_prefix_span(word, "starts-with(x)")? == .Some(Span { lo: 0, hi: 11 })
+    assert catalog_prefix_span(word, "== other")? == .Some(Span { lo: 0, hi: 2 })
+    assert catalog_prefix_span(word, " word")? is .None
+    assert catalog_prefix_span(word, "[1]")? is .None
+}
+
+test "catalog content line regex splits plain inline and print segments" {
+    let line = mh_content_line_regex().compile()?
+
+    let plain = line.find_all("plain text")
+    assert plain.len() == 1
+    assert plain[0].span() == Span { lo: 0, hi: 10 }
+    assert plain[0].group_owned(1, "plain text") == .Some("plain text")
+    assert plain[0].group_owned(2, "plain text") is .None
+    assert plain[0].group_owned(3, "plain text") is .None
+
+    let mixed_hay = "hello {{ name }} world"
+    let mixed = line.find_all(mixed_hay)
+    assert mixed.len() == 2
+    assert mixed[0].span() == Span { lo: 0, hi: 16 }
+    assert mixed[0].group_owned(1, mixed_hay) == .Some("hello ")
+    assert mixed[0].group_owned(2, mixed_hay) is .None
+    assert mixed[0].group_owned(3, mixed_hay) == .Some(" name ")
+    assert mixed[1].span() == Span { lo: 16, hi: 22 }
+    assert mixed[1].group_owned(1, mixed_hay) == .Some(" world")
+
+    let calls_hay = "={{ fn(a) }}={{ x }}"
+    let calls = line.find_all(calls_hay)
+    assert calls.len() == 1
+    assert calls[0].span() == Span { lo: 0, hi: 20 }
+    assert calls[0].group_owned(1, calls_hay) == .Some("")
+    assert calls[0].group_owned(2, calls_hay) == .Some(" fn(a) ")
+    assert calls[0].group_owned(3, calls_hay) == .Some(" x ")
+
+    let empty = line.find_all("")
+    assert empty.len() == 1
+    assert empty[0].span() == Span { lo: 0, hi: 0 }
+}
+
+test "catalog print-expression content regex captures expression and modifiers" {
+    let expr = mh_print_expression_content_regex()
+    assert catalog_whole(expr, "name")?
+    assert catalog_whole_group(expr, "name", 1)? == .Some("name")
+    assert catalog_whole_group(expr, "name", 2)? is .None
+
+    assert catalog_whole(expr, "user.name | trim")?
+    assert catalog_whole_group(expr, "user.name | trim", 1)? == .Some("user.name")
+    assert catalog_whole_group(expr, "user.name | trim", 2)? == .Some(" trim")
+
+    assert catalog_whole(expr, "  value  // note")?
+    assert catalog_whole_group(expr, "  value  // note", 1)? == .Some("value  // note")
+    assert catalog_whole_group(expr, "value | trim // note", 1)? == .Some("value | trim // note")
+    assert catalog_whole_group(expr, "value | trim // note", 2)? is .None
+    assert !catalog_whole(expr, "")?
+}
+
+/// The inner `[type]` capture used by `InfraNodeParser.infraHeader`.
+priv fn mh_infra_type_capture() -> Pat {
+    build { p =>
+        p.capture { q =>
+            q.one_or_more { r =>
+                r.neg_lookahead_lit("]")
+                r.any()
+            }
+        }
+    }
+}
+
+/// `InfraNodeParser.infraHeader`.
+priv fn mh_infra_header() -> Pat {
+    build { p =>
+        p.capture { q =>
+            q.one_or_more { r =>
+                r.neg_lookahead { s =>
+                    s.choice_of_literals(["[", "#", "(", "//", " -- "])
+                }
+                r.any()
+            }
+        }
+        p.optional { q =>
+            q.whitespaces()
+            q.lit("[")
+            q.add(mh_infra_type_capture())
+            q.lit("]")
+        }
+        p.optional { q =>
+            q.capture_pat(mh_tags())
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// Custom-list API line with one property.
+priv fn mh_custom_list_api_single_property() -> Pat {
+    build { p =>
+        p.lit("list by")
+        p.whitespaces()
+        p.capture_pat(mh_name_with_whitespace())
+        p.add(mh_comments())
+    }
+}
+
+/// Custom-list API line with an `and`/`or` property condition.
+priv fn mh_custom_list_api_with_condition() -> Pat {
+    build { p =>
+        p.lit("list by")
+        p.whitespaces()
+        p.capture_pat(mh_name_with_whitespace())
+        p.whitespaces()
+        p.capture { q =>
+            q.choice_of_literals(["and", "or"])
+        }
+        p.whitespaces()
+        p.capture { q =>
+            q.add(mh_name_with_whitespace())
+            q.optional_lit("[]")
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// `CopyFileStmt.stmtRegex`.
+priv fn mh_copy_file_stmt() -> Pat {
+    build { p =>
+        p.lit("copy-file")
+        p.whitespaces1()
+        p.capture_pat(mh_valid_string_value())
+        p.optional { q =>
+            q.whitespaces1()
+            q.lit("as")
+            q.whitespaces1()
+            q.capture_pat(mh_valid_string_value())
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// `ThrowErrorStmt.stmtRegex`.
+priv fn mh_throw_error_stmt() -> Pat {
+    build { p =>
+        p.lit("fatal-error")
+        p.whitespaces1()
+        p.capture_pat(mh_anything())
+        p.whitespaces()
+        p.add(mh_comments())
+    }
+}
+
+/// `SetStrVarStmt.setVarBlockRegex`.
+priv fn mh_set_str_block_stmt() -> Pat {
+    build { p =>
+        p.lit("set-str")
+        p.whitespaces1()
+        p.capture_pat(mh_variable_or_object_property())
+        p.add(mh_modifiers_for_expression_capturing())
+        p.add(mh_comments())
+    }
+}
+
+/// `SetStrVarStmt.setVarLineRegex`.
+priv fn mh_set_str_line_stmt() -> Pat {
+    build { p =>
+        p.lit("set-str")
+        p.whitespaces1()
+        p.capture_pat(mh_variable_or_object_property())
+        p.whitespaces1()
+        p.lit("=")
+        p.whitespaces1()
+        p.capture_pat(mh_anything())
+        p.add(mh_modifiers_for_expression_capturing())
+        p.add(mh_comments())
+    }
+}
+
+/// `IfStmt.ifRegex`.
+priv fn mh_if_stmt() -> Pat {
+    build { p =>
+        p.lit("if")
+        p.whitespaces1()
+        p.capture_pat(mh_anything())
+        p.whitespaces()
+        p.add(mh_comments())
+    }
+}
+
+/// `IfStmt.elseIfRegex`.
+priv fn mh_else_if_stmt() -> Pat {
+    build { p =>
+        p.lit("else-if")
+        p.whitespaces1()
+        p.capture_pat(mh_anything())
+        p.whitespaces()
+        p.add(mh_comments())
+    }
+}
+
+/// `for` statement pattern.
+priv fn mh_for_stmt() -> Pat {
+    build { p =>
+        p.lit("for")
+        p.whitespaces1()
+        p.capture_pat(mh_variable_or_object_property())
+        p.whitespaces1()
+        p.lit("in")
+        p.whitespaces1()
+        p.capture { q =>
+            q.choice { c =>
+                c.add(mh_variable())
+                c.add(mh_object_property())
+            }
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// `RenderFolderStmt.stmtRegex`.
+priv fn mh_render_folder_stmt() -> Pat {
+    build { p =>
+        p.lit("render-folder")
+        p.whitespaces1()
+        p.capture_pat(mh_valid_string_value())
+        p.optional { q =>
+            q.whitespaces1()
+            q.lit("to")
+            q.whitespaces1()
+            q.capture_pat(mh_valid_string_value())
+        }
+        p.add(mh_comments())
+    }
+}
+
+/// `SpacelessStmt.stmtRegex`.
+priv fn mh_spaceless_stmt() -> Pat {
+    build { p =>
+        p.lit("spaceless")
+        p.add(mh_comments())
+    }
+}
+
+/// `FunctionCallStmt.stmtRegex`.
+priv fn mh_function_call_stmt() -> Pat {
+    build { p =>
+        p.lit("call")
+        p.whitespaces1()
+        p.add(mh_function_invocation_named_args_capturing())
+        p.add(mh_comments())
+    }
+}
+
+test "catalog infra header regex captures raw name type and tags" {
+    let header = mh_infra_header()
+    let line = "Kafka Events [message-broker] #async // desc"
+    assert catalog_whole(header, line)?
+    assert catalog_whole_group(header, line, 1)? == .Some("Kafka Events ")
+    assert catalog_whole_group(header, line, 2)? == .Some("message-broker")
+    assert catalog_whole_group(header, line, 3)? == .Some(" #async")
+
+    let typed = "PostgreSQL [database]"
+    assert catalog_whole(header, typed)?
+    assert catalog_whole_group(header, typed, 1)? == .Some("PostgreSQL ")
+    assert catalog_whole_group(header, typed, 3)? is .None
+
+    let described = "Kafka Events  -- desc"
+    assert !catalog_whole(header, described)?
+    assert catalog_prefix_span(header, described)? == .Some(Span { lo: 0, hi: 14 })
+    assert catalog_group(header, described, 1)? == .Some("Kafka Events ")
+    assert !catalog_whole(header, "[database]")?
+}
+
+test "catalog custom-list API regexes capture properties and operators" {
+    let single = mh_custom_list_api_single_property()
+    assert catalog_whole(single, "list by airline code//comment")?
+    assert catalog_whole_group(single, "list by airline code//comment", 1)? == .Some("airline code")
+    assert catalog_whole_group(single, "list by airline code //comment", 1)? == .Some("airline code ")
+    assert !catalog_whole(single, "list by ")?
+    assert !catalog_whole(single, "show airline")?
+
+    let conditional = mh_custom_list_api_with_condition()
+    let line = "list by airline code and country[]//comment"
+    assert catalog_whole(conditional, line)?
+    assert catalog_whole_group(conditional, line, 1)? == .Some("airline code ")
+    assert catalog_whole_group(conditional, line, 2)? == .Some("and")
+    assert catalog_whole_group(conditional, line, 3)? == .Some("country[]")
+
+    let or_line = "list by code or country"
+    assert catalog_whole_group(conditional, or_line, 2)? == .Some("or")
+    assert catalog_whole_group(conditional, or_line, 3)? == .Some("country")
+    assert catalog_whole(conditional, "list by code xor country")?
+    assert catalog_whole_group(conditional, "list by code xor country", 1)? == .Some("code x")
+    assert catalog_whole_group(conditional, "list by code xor country", 2)? == .Some("or")
+    assert !catalog_whole(conditional, "list by code plus country")?
+}
+
+test "catalog copy-file render-folder and spaceless statements" {
+    let copy = mh_copy_file_stmt()
+    assert catalog_whole(copy, "copy-file 'a.txt' as destFile // comment")?
+    assert catalog_whole_group(copy, "copy-file 'a.txt' as destFile // comment", 1)? == .Some("'a.txt'")
+    assert catalog_whole_group(copy, "copy-file 'a.txt' as destFile // comment", 2)? == .Some("destFile")
+    assert catalog_whole_group(copy, "copy-file sourceFile", 2)? is .None
+    assert !catalog_whole(copy, "copy-file")?
+
+    let render = mh_render_folder_stmt()
+    assert catalog_whole(render, "render-folder 'tpl' to outputDir // comment")?
+    assert catalog_whole_group(render, "render-folder 'tpl' to outputDir // comment", 1)? == .Some("'tpl'")
+    assert catalog_whole_group(render, "render-folder 'tpl' to outputDir // comment", 2)? == .Some("outputDir")
+    assert catalog_whole_group(render, "render-folder sourceDir", 2)? is .None
+    assert !catalog_whole(render, "render-folder")?
+
+    let spaceless = mh_spaceless_stmt()
+    assert catalog_whole(spaceless, "spaceless // comment")?
+    assert catalog_whole(spaceless, "spaceless")?
+    assert !catalog_whole(spaceless, "spaceless now")?
+}
+
+test "catalog fatal-error if and else-if statements capture lazy expressions" {
+    let fatal = mh_throw_error_stmt()
+    assert catalog_whole(fatal, "fatal-error 'bad input' // comment")?
+    assert catalog_whole_group(fatal, "fatal-error 'bad input' // comment", 1)? == .Some("'bad input'")
+    assert !catalog_whole(fatal, "fatal-error")?
+
+    let if_stmt = mh_if_stmt()
+    assert catalog_whole(if_stmt, "if user.is-valid and count > 0 // comment")?
+    assert catalog_whole_group(if_stmt, "if user.is-valid and count > 0 // comment", 1)? == .Some("user.is-valid and count > 0")
+    assert !catalog_whole(if_stmt, "if")?
+
+    let else_if = mh_else_if_stmt()
+    assert catalog_whole(else_if, "else-if count == 0 // comment")?
+    assert catalog_whole_group(else_if, "else-if count == 0 // comment", 1)? == .Some("count == 0")
+    assert !catalog_whole(else_if, "else-if")?
+}
+
+test "catalog set-str block and line variants capture variables values and modifiers" {
+    let block = mh_set_str_block_stmt()
+    assert catalog_whole(block, "set-str title | trim // comment")?
+    assert catalog_whole_group(block, "set-str title | trim // comment", 1)? == .Some("title")
+    assert catalog_whole_group(block, "set-str title | trim // comment", 2)? == .Some(" trim ")
+    assert catalog_whole(block, "set-str @obj.prop")?
+    assert !catalog_whole(block, "set-str")?
+
+    let line = mh_set_str_line_stmt()
+    let text = "set-str title = 'hello' | trim // comment"
+    assert catalog_whole(line, text)?
+    assert catalog_whole_group(line, text, 1)? == .Some("title")
+    assert catalog_whole_group(line, text, 2)? == .Some("'hello'")
+    assert catalog_whole_group(line, text, 3)? == .Some(" trim ")
+    assert catalog_whole(line, "set-str @obj.prop = 42")?
+    assert !catalog_whole(line, "set-str title =")?
+}
+
+test "catalog for and function-call statements capture exact operands" {
+    let for_stmt = mh_for_stmt()
+    assert catalog_whole(for_stmt, "for item in items // comment")?
+    assert catalog_whole_group(for_stmt, "for item in items // comment", 1)? == .Some("item")
+    assert catalog_whole_group(for_stmt, "for item in items // comment", 2)? == .Some("items")
+    assert catalog_whole_group(for_stmt, "for item in @ctx.items", 2)? == .Some("@ctx.items")
+    assert !catalog_whole(for_stmt, "for item items")?
+
+    let call = mh_function_call_stmt()
+    let line = "call renderRow(count: 42, label: 'x') // comment"
+    assert catalog_whole(call, line)?
+    assert catalog_whole_group(call, line, 1)? == .Some("renderRow")
+    assert catalog_whole_group(call, line, 2)? == .Some("count: 42, label: 'x'")
+    assert !catalog_whole(call, "call renderRow(42)")?
+    assert !catalog_whole(call, "call")?
+}
+
+
+/// Variable-value pattern, using the same value grammar as other valid values.
+priv fn mh_variable_value() -> Pat {
+    mh_valid_value()
+}
+
+test "catalog direct literal and function-name capture regexes" {
+    let double = mh_double_literal_capturing()
+    assert catalog_whole_group(double, "42.5", 1)? == .Some("42.5")
+    assert !catalog_whole(double, "42")?
+
+    let integer = mh_integer_literal_capturing()
+    assert catalog_whole_group(integer, "42", 1)? == .Some("42")
+    assert !catalog_whole(integer, "42.5")?
+
+    let name = mh_function_name_capturing()
+    assert catalog_whole(name, "render row")?
+    assert catalog_whole_group(name, "render row", 1)? == .Some("render row")
+    assert !catalog_whole(name, "1render")?
+
+    assert catalog_whole(mh_variable_value(), "@obj.prop")?
+    assert catalog_whole(mh_variable_value(), "'text'")?
+    assert !catalog_whole(mh_variable_value(), "unclosed'")?
+}
+
+test "catalog property and parameter type punctuation nuances" {
+    assert catalog_whole(mh_property_type(), "A,B")?
+    assert catalog_whole(mh_property_type(), "A\"B")?
+    assert !catalog_whole(mh_property_type(), "A\\B")?
+    assert !catalog_whole(mh_parameter_type(), "A,B")?
+    assert catalog_whole(mh_parameter_type(), "A\"B")?
+    assert !catalog_whole(mh_parameter_type(), "A\\B")?
+}
+
+/// Attribute key/value separator pattern.
+priv fn mh_attribute_separator() -> Pat {
+    choice_of_literals([":", "="])
+}
+
+/// Non-capturing constraint assignment pattern.
+priv fn mh_property_constraint() -> Pat {
+    build { p =>
+        p.add(mh_name_with_whitespace())
+        p.whitespaces()
+        p.lit("=")
+        p.whitespaces()
+        p.add(mh_property_constraint_value())
+    }
+}
+
+test "catalog small internal model regex fragments" {
+    assert catalog_whole(mh_attribute_separator(), ":")?
+    assert catalog_whole(mh_attribute_separator(), "=")?
+    assert !catalog_whole(mh_attribute_separator(), "," )?
+
+    assert catalog_whole(mh_attribute(), "unique = true")?
+    assert catalog_whole(mh_attribute(), "pk")?
+    assert !catalog_whole(mh_attribute(), "unique =")?
+
+    assert catalog_whole(mh_property_constraint(), "min length = 10")?
+    assert !catalog_whole(mh_property_constraint(), "min=10}")?
+    assert !catalog_whole(mh_property_constraint(), "min =")?
+}

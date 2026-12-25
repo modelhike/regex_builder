@@ -1,0 +1,8 @@
+Package {
+    name: "regex_builder"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

@@ -1,0 +1,427 @@
+namespace regex_builder
+
+test "literal escaping and scalar-count precedence" {
+    assert escape_literal("\\.+*?()|[]{}^$") == r"\\\.\+\*\?\(\)\|\[\]\{\}\^\$"
+    assert lit(",").pattern() == ","
+    assert lit("[]").pattern() == "\\[\\]"
+    let p = build { p =>
+        p.optional_lit(",")
+    }
+    assert p.pattern() == ",?"
+    let q = build { p =>
+        p.optional_lit("[]")
+    }
+    assert q.pattern() == "(?:\\[\\])?"
+}
+
+test "composition wraps alternations before concatenation" {
+    let p = build { p =>
+        p.choice_of_literals(["a", "b"])
+        p.lit("c")
+    }
+    assert p.pattern() == "(?:a|b)c"
+}
+
+test "nested quantifier wrapping" {
+    let p = build { p =>
+        p.one_or_more { q =>
+            q.lit("a")
+        }
+        p.one_or_more_pat(build { q =>
+            q.lit("a")
+            q.one_or_more { r =>
+                r.lit("b")
+            }
+        })
+    }
+    assert p.pattern() == "a+(?:ab+)+"
+}
+
+test "compile captures and exact whole matching" {
+    let pat = build { p =>
+        p.capture_named("word") { q =>
+            q.one_or_more { r =>
+                r.word()
+            }
+        }
+    }
+    let rx = pat.compile()?
+    assert !rx.is_pcre()
+    let m = rx.first_match("--abc--") ?? return assert false
+    assert m.span() == Span { lo: 2, hi: 5 }
+    assert m.text("--abc--") == "abc"
+    assert m.text_owned("--abc--") == "abc"
+    assert m.named("word", "--abc--") == .Some("abc")
+    assert m.named_owned("word", "--abc--") == .Some("abc")
+    assert rx.capture_names().len() == 1
+    assert rx.whole_match("abc") is .Some(_)
+    assert rx.whole_match("abc-") is .None
+}
+
+test "ordered alternation whole_match remains semantically exact" {
+    let rx = choice_of_literals(["a", "ab"]).compile()?
+    assert rx.whole_match("ab") is .Some(_)
+    let m = rx.whole_match("ab") ?? return assert false
+    assert m.span() == Span { lo: 0, hi: 2 }
+}
+
+test "predefined classes render expected regex text" {
+    let p = build { p =>
+        p.any()
+        p.any_non_newline()
+        p.whitespace()
+        p.non_whitespace()
+        p.horizontal_whitespace()
+        p.digit()
+        p.non_digit()
+        p.word()
+        p.non_word()
+        p.hex_digit()
+        p.newline()
+        p.unicode_prop("L")
+        p.not_unicode_prop("L")
+    }
+    assert p.pattern() == "[\\s\\S].\\s\\S[ \\t]\\d\\D\\w\\W[0-9A-Fa-f](?:\\r\\n|[\\n\\r])\\p{L}\\P{L}"
+    let q = build { p =>
+        p.whitespaces()
+        p.whitespaces1()
+    }
+    assert q.pattern() == "\\s*\\s+"
+}
+
+test "character classes escape members and support unicode ranges" {
+    let p = build { p =>
+        p.any_of("()[]\"'^-&\\~")
+    }
+    let rx = p.compile()?
+    assert rx.is_whole_match("(")
+    assert rx.is_whole_match(")")
+    assert rx.is_whole_match("[")
+    assert rx.is_whole_match("]")
+    assert rx.is_whole_match("\"")
+    assert rx.is_whole_match("'")
+    assert rx.is_whole_match("^")
+    assert rx.is_whole_match("-")
+    assert rx.is_whole_match("&")
+    assert rx.is_whole_match("\\")
+    assert rx.is_whole_match("~")
+    assert !rx.is_whole_match("x")
+
+    let r = build { p =>
+        p.range(0xe9, 0x3a9)
+    }
+    assert r.pattern() == "[é-Ω]"
+    let rrx = r.compile()?
+    assert rrx.is_whole_match("Λ")
+    assert !rrx.is_whole_match("a")
+
+    let custom = char_class { cc =>
+        cc.range('a', 'z')
+        cc.any_of("_-")
+        cc.digit()
+        cc.whitespace()
+        cc.unicode_prop("L")
+    }
+    assert custom.pattern() == "[a-z_\\-\\d\\s\\p{L}]"
+    let negated = negated_char_class { cc =>
+        cc.range('0', '9')
+    }
+    assert negated.pattern() == "[^0-9]"
+}
+
+test "quantifiers render greedy reluctant possessive exact and bounded forms" {
+    let p = build { p =>
+        p.optional { q => q.lit("a") }
+        p.zero_or_more { q => q.lit("b") }
+        p.zero_or_more_reluctant { q => q.lit("c") }
+        p.one_or_more { q => q.lit("d") }
+        p.one_or_more_reluctant { q => q.lit("e") }
+        p.repeat_exact(3) { q => q.lit("f") }
+        p.repeat_at_least(2) { q => q.lit("g") }
+        p.repeat_at_least_mode(2, .Reluctant) { q => q.lit("h") }
+        p.repeat_between(1, 3) { q => q.lit("ij") }
+    }
+    assert p.pattern() == "a?b*c*?d+e+?f{3}g{2,}h{2,}?(?:ij){1,3}"
+
+    let possessive = build { p =>
+        p.one_or_more_mode(.Possessive) { q => q.lit("a") }
+    }
+    assert possessive.pattern() == "a++"
+    assert possessive.requires_pcre()
+
+    let nested = build { p =>
+        p.one_or_more_pat(build { q =>
+            q.one_or_more { r => r.lit("a") }
+        })
+    }
+    assert nested.pattern() == "(?:a+)+"
+
+    let empty = build { p =>
+        p.optional { _ => }
+    }
+    assert empty.pattern() == "(?:)?"
+}
+
+test "choice forms preserve branch text and precedence" {
+    let p = choice { c =>
+        c.alt { q => q.lit("ab") }
+        c.lit("cd")
+        c.add(raw("e+"))
+    }
+    assert p.pattern() == "ab|cd|e+"
+    assert choice_of_literals(["red", "blue"]).pattern() == "red|blue"
+    let single = choice { c =>
+        c.lit("alone")
+    }
+    assert single.pattern() == "alone"
+    let in_seq = build { p =>
+        p.lit("x")
+        p.add(choice_of_literals(["a", "b"]))
+        p.lit("y")
+    }
+    assert in_seq.pattern() == "x(?:a|b)y"
+}
+
+test "captures lookarounds anchors backreferences and flags render correctly" {
+    let p = build { p =>
+        p.start_of_input()
+        p.capture { q => q.lit("a") }
+        p.capture_named("tail") { q => q.one_or_more { r => r.word() } }
+        p.lookahead { q => q.lit("z") }
+        p.neg_lookahead_lit("q")
+        p.lookbehind { q => q.lit("a") }
+        p.neg_lookbehind { q => q.lit("b") }
+        p.word_boundary()
+        p.backref(1)
+        p.backref_named("tail")
+        p.end_of_input()
+    }
+    assert p.pattern() == "\\A(a)(?P<tail>\\w+)(?=z)(?!q)(?<=a)(?<!b)\\b\\1\\k<tail>\\z"
+    assert p.requires_pcre()
+
+    let scoped = build { p =>
+        p.case_insensitive { q => q.lit("a") }
+        p.case_sensitive { q => q.lit("b") }
+        p.dot_all { q => q.any_non_newline() }
+        p.multiline { q => q.start_of_line() }
+        p.flags("im-s") { q => q.lit("c") }
+    }
+    assert scoped.pattern() == "(?i:a)(?-i:b)(?s:.)(?m:^)(?im-s:c)"
+}
+
+test "group and raw composition" {
+    let p = build { p =>
+        p.group { q =>
+            q.lit("ab")
+        }
+        p.raw("cd")
+    }
+    assert p.pattern() == "(?:ab)cd"
+    assert raw("a+").pattern() == "a+"
+
+    let top_alt = build { p =>
+        p.raw("a|b")
+        p.lit("c")
+    }
+    assert top_alt.pattern() == "(?:a|b)c"
+
+    let grouped_alt = build { p =>
+        p.raw("(a|b)")
+        p.lit("c")
+    }
+    assert grouped_alt.pattern() == "(a|b)c"
+
+    let escaped_alt = build { p =>
+        p.raw(r"a\|b")
+        p.lit("c")
+    }
+    assert escaped_alt.pattern() == r"a\|bc"
+
+    let class_alt = build { p =>
+        p.raw("[|]")
+        p.lit("c")
+    }
+    assert class_alt.pattern() == "[|]c"
+}
+
+/// Returns the validation error carried by `p`, or `EmptyChoice` as an unreachable sentinel.
+priv fn validation_error(p: Pat) -> BuildError {
+    try {
+        p.validate()?
+        .EmptyChoice
+    } catch {
+        e => e,
+    }
+}
+
+/// Returns the compile error for `p`, or `EmptyChoice` as an unreachable sentinel.
+priv fn compile_error(p: Pat, options: Options) -> BuildError {
+    try {
+        let _ = p.compile_with(options)?
+        .EmptyChoice
+    } catch {
+        e => e,
+    }
+}
+
+test "construction errors are recorded and validated" {
+    let repeat = build { p =>
+        p.repeat_between(4, 2) { q => q.lit("a") }
+    }
+    assert validation_error(repeat) is .InvalidRepeat { min: 4, max: 2 }
+
+    let range = build { p =>
+        p.range('z', 'a')
+    }
+    assert validation_error(range) is .InvalidRange { .. }
+
+    let class_range = build { p =>
+        p.char_class { cc =>
+            cc.range('z', 'a')
+        }
+    }
+    assert validation_error(class_range) is .InvalidRange { .. }
+
+    assert validation_error(choice { _ => }) is .EmptyChoice
+    assert validation_error(char_class { _ => }) is .EmptyClass
+    assert validation_error(char_class { cc => cc.any_of("") }) is .EmptyClass
+    assert validation_error(negated_char_class { _ => }) is .EmptyClass
+
+    let bad_name = build { p =>
+        p.capture_named("1bad") { q => q.lit("a") }
+    }
+    assert validation_error(bad_name) is .InvalidGroupName { .. }
+
+    let bad_backref_name = build { p =>
+        p.backref_named("bad-name")
+    }
+    assert validation_error(bad_backref_name) is .InvalidGroupName { .. }
+
+    let bad_backref = build { p =>
+        p.backref(0)
+    }
+    assert validation_error(bad_backref) is .InvalidBackref { index: 0 }
+
+    let bad_flags = build { p =>
+        p.flags("i--m") { q => q.lit("a") }
+    }
+    assert validation_error(bad_flags) is .InvalidFlags { .. }
+
+    let bad_scalar = build { p =>
+        p.range(0xd800, 0x10ffff)
+    }
+    assert validation_error(bad_scalar) is .InvalidScalar { code: 0xd800 }
+}
+
+test "engine selection and options control compilation semantics" {
+    let look = build { p =>
+        p.lit("a")
+        p.lookahead { q => q.lit("b") }
+    }
+    assert look.requires_pcre()
+    let auto = look.compile()?
+    assert auto.is_pcre()
+    assert auto.is_match("ab")
+    assert !auto.is_match("ac")
+
+    let lin_err = compile_error(look, Options { engine: .Linear })
+    assert lin_err is .Refused { .. }
+
+    let pcre = look.compile_with(Options { engine: .Pcre })?
+    assert pcre.is_pcre()
+    assert pcre.is_match("ab")
+
+    let ci = lit("abc").compile_with(Options { case_insensitive: true })?
+    assert ci.is_whole_match("ABC")
+    assert !ci.is_whole_match("ABD")
+
+    let scoped = build { p =>
+        p.case_insensitive { q => q.lit("abc") }
+    }
+    let scoped_rx = scoped.compile()?
+    assert scoped_rx.is_whole_match("AbC")
+
+    let ml = build { p =>
+        p.start_of_line()
+        p.lit("abc")
+        p.end_of_line()
+    }
+    let ml_rx = ml.compile_with(Options { multi_line: true })?
+    assert ml_rx.is_match("xx\nabc\nyy")
+    assert !ml_rx.is_match("xxabcyy")
+
+    let dot = build { p =>
+        p.any_non_newline()
+    }
+    let no_dot_all = dot.compile_with(Options { dot_all: false })?
+    assert !no_dot_all.is_whole_match("\n")
+    let with_dot_all = dot.compile_with(Options { dot_all: true })?
+    assert with_dot_all.is_whole_match("\n")
+}
+
+test "capture indexing named groups and backreferences match at runtime" {
+    let pat = build { p =>
+        p.capture { q => q.lit("a") }
+        p.capture_named("word") { q =>
+            q.one_or_more { r => r.word() }
+        }
+        p.backref(1)
+        p.backref_named("word")
+    }
+    let rx = pat.compile()?
+    assert rx.is_pcre()
+    let hay = "abcabc"
+    let m = rx.first_match(hay) ?? return assert false
+    assert m.text_owned(hay) == "abcabc"
+    assert m.group_count() == 3
+    assert m.group(1, hay) == .Some("a")
+    assert m.group_owned(1, hay) == .Some("a")
+    assert m.group(2, hay) == .Some("bc")
+    assert m.group_owned(2, hay) == .Some("bc")
+    assert m.named("word", hay) == .Some("bc")
+    assert m.named_owned("word", hay) == .Some("bc")
+    assert m.named_span("missing") is .None
+}
+
+test "prefix first_match_at find_all replace and split semantics" {
+    let rx = build { p =>
+        p.one_or_more { q => q.digit() }
+    }.compile()?
+
+    let first = rx.first_match_at("--123--456", 0) ?? return assert false
+    assert first.span() == Span { lo: 2, hi: 5 }
+    assert rx.prefix_match("123abc") is .Some(_)
+    assert rx.prefix_match("abc123") is .None
+    assert rx.is_prefix_match("123abc")
+    assert !rx.is_prefix_match("abc123")
+
+    assert rx.replace_first("abc123def456", "#") == "abc#def456"
+    assert rx.replace_all("abc123def456", "#") == "abc#def#"
+    assert rx.replace_all_with("abc123def456") { m, hay =>
+        "<${m.text_owned(hay)}>"
+    } == "abc<123>def<456>"
+
+    let comma = lit(",").compile()?
+    let parts = comma.split("a,b,,c")
+    assert parts.len() == 4
+    assert parts[0] == "a" && parts[1] == "b" && parts[2] == "" && parts[3] == "c"
+}
+
+test "find_all suppresses adjacent empty matches and advances by unicode scalars" {
+    let rx = raw("a*").compile()?
+    let matches = rx.find_all("baa")
+    assert matches.len() == 2
+    assert matches[0].span() == Span { lo: 0, hi: 0 }
+    assert matches[1].span() == Span { lo: 1, hi: 3 }
+
+    let empty_matches = rx.find_all("béb")
+    assert empty_matches.len() == 4
+    assert empty_matches[0].span() == Span { lo: 0, hi: 0 }
+    assert empty_matches[1].span() == Span { lo: 1, hi: 1 }
+    assert empty_matches[2].span() == Span { lo: 3, hi: 3 }
+    assert empty_matches[3].span() == Span { lo: 4, hi: 4 }
+
+    let empty_input = rx.find_all("")
+    assert empty_input.len() == 1
+    assert empty_input[0].span() == Span { lo: 0, hi: 0 }
+}
