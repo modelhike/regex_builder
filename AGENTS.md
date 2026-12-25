@@ -13,8 +13,8 @@ Run normal Blood commands from this package directory:
 ```sh
 # inner loop
 blood test
-blood test builder_tests.blood
-blood test -k '<test-name-substring>' perf_and_advanced_tests.blood
+blood test src/builder_tests.blood
+blood test -k '<test-name-substring>' src/perf_and_advanced_tests.blood
 
 # finish gate
 blood check
@@ -28,15 +28,15 @@ When this checkout is a member of the ModelHike monorepo workspace, run workspac
 
 | Path | Responsibility |
 |---|---|
-| `types.blood` | `Pat`, precedence, quantifier modes, engines, dialects, options, spans, and `BuildError` |
-| `escape.blood` | Literal/class escaping, precedence helpers, and deferred validation helpers |
-| `builder.blood` | Scoped trailing-closure builders for sequences, alternation, and character classes |
-| `compile.blood` | Compilation, engine routing, matching, capture, replacement, split, byte-slice, and scratch APIs |
-| `builder_tests.blood` | Core construction, rendering, validation, and matching tests |
-| `perf_and_advanced_tests.blood` | Zero-allocation, PCRE-budget, byte-slice, template, documentation, and README tests |
+| `src/types.blood` | `Pat`, precedence, quantifier modes, engines, dialects, options, spans, and `BuildError` |
+| `src/escape.blood` | Literal/class escaping, precedence helpers, and deferred validation helpers |
+| `src/builder.blood` | Scoped trailing-closure builders for sequences, alternation, and character classes |
+| `src/compile.blood` | Compilation, engine routing, matching, capture, replacement, split, byte-slice, and scratch APIs |
+| `src/builder_tests.blood` | Core construction, rendering, validation, and matching tests |
+| `src/perf_and_advanced_tests.blood` | Zero-allocation, PCRE-budget, byte-slice, template, documentation, and README tests |
 | `examples/modelhike_catalog_tests.blood` | Real-world ModelHike regex catalog regression tests |
 | `docs/` | API reference, recipes, engine/dialect semantics, and performance guidance |
-| `REPO.md` | Package file tree, examples, documentation, and module responsibilities |
+| `.repo/REPO.md` | Package file tree, examples, documentation, and module responsibilities |
 
 ## Behavioral invariants
 

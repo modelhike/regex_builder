@@ -161,7 +161,7 @@ Detailed guides live under [`docs/`](docs/):
 
 ## Project layout
 
-[REPO.md](REPO.md) maps the package files, examples, documentation, and module responsibilities.
+[REPO.md](.repo/REPO.md) maps the package files, examples, documentation, and module responsibilities.
 
 ---
 
@@ -181,7 +181,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 
 ## Contributing and security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Third-party attribution is in [CREDITS.md](CREDITS.md).
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md), [SECURITY.md](.github/SECURITY.md), and [CODE_OF_CONDUCT.md](.github/CODE_OF_CONDUCT.md). Third-party attribution is in [CREDITS.md](CREDITS.md).
 
 ## License
 

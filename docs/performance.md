@@ -14,7 +14,7 @@
 | Captures (read-only) | `first_match`, `m.text(hay)`, `m.group(1, hay)`, `r.named(m, "k", hay)` | Allocates group span vector; borrows `view str` / `[u8]` with zero string copies |
 | Captures (owned) | `m.text_owned(hay)`, `m.group_owned(1, hay)`, `m.named_owned("k", hay)` | Single pass copy per extracted string |
 
-Verified in `perf_and_advanced_tests.blood` using `std.perf.heap_allocs()`: warm loops calling `is_match`, `is_match_bytes`, `is_whole_match`, `is_whole_match_bytes`, `is_prefix_match`, `is_prefix_match_bytes`, `find_span_bytes_at_scratch`, `find_all_spans_bytes_into`, and unanchored `whole_match` rejection perform **0 heap allocations**.
+Verified in `src/perf_and_advanced_tests.blood` using `std.perf.heap_allocs()`: warm loops calling `is_match`, `is_match_bytes`, `is_whole_match`, `is_whole_match_bytes`, `is_prefix_match`, `is_prefix_match_bytes`, `find_span_bytes_at_scratch`, `find_all_spans_bytes_into`, and unanchored `whole_match` rejection perform **0 heap allocations**.
 
 ---
 
