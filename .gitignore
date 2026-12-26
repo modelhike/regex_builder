@@ -1,6 +1,7 @@
 # Blood local state and fetched packages
 .blood/
 private/
+package.lock
 
 # Local build outputs
 bin/
