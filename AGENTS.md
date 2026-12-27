@@ -22,7 +22,6 @@ blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
 
-When this checkout is a member of the ModelHike monorepo workspace, run workspace commands through `../../scripts/workspace` (for example `../../scripts/workspace test regex_builder`) so sibling dependencies resolve locally during development.
 
 ## Source map
 

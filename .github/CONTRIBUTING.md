@@ -11,7 +11,7 @@ Thank you for helping improve ModelHike.
 
 ## Development requirements
 
-- Blood 0.0.22
+- Blood 0.0.25
 - Clang 16 or newer
 - macOS 15+ arm64, Linux x86-64-v3, or Linux arm64
 - Node.js 20 or newer when running tests that execute the JavaScript conformance harness
