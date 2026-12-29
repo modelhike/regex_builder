@@ -6,6 +6,8 @@ Package-local working notes for agents. Keep this file current when package stru
 
 `regex_builder` is a reusable declarative regular-expression builder for Blood, layered only on Blood's first-party `pkg/regex`. It is deliberately independent of ModelHike: do not add dependencies on `modelhike`, `modelhike_blueprints`, or `modelhike_cli`.
 
+Do not name a specific Blood version in current-state prose, docs, or examples; the `toolchain:` pins in the manifests are authoritative. Dated historical records such as changelogs are exempt.
+
 ## Commands
 
 Run normal Blood commands from this package directory:
